@@ -1,28 +1,18 @@
-# 🇬🇧 NALA-Understory-RS (`v1.3.0-nala.6.6.6`) — English Documentation (Wave-12: 4-Bit Q4 HNSW-Lite, XMSS-Lite PQ Merkle, Lakehouse & ZK Selective Disclosure)
+# 🇬🇧 NALA-Understory-RS (`v1.4.0-nala.6.6.6`) — English Documentation (Upstream Sync `#61`–`#63` + Wave-13: Roaring-Lite, Causal Merge, Offline HTML Atlas & Constant-Time `GF(256)` Shamir)
 
-> **100% Native Safe Rust-Turbo (`Edition 2024`, Zero-Node.js, Zero-Python, `0` External Crates, `0` `unsafe`, `0` Compiler Warnings, `~1.06 MB` Single Binary)**  
-> **52 Static Prompt-Cache-Safe MCP Tools · 54/54 Release Unit Tests (`0.04 s`) · 55 Benchmarked Subsystems · Verified on Apple Silicon M4 Max, Linux x86_64/arm64, Airgapped Proxmox VE 9.2 (`unshare -n env -i`) & Windows 11**
+> **100% Native Safe Rust-Turbo (`Edition 2024`, Zero-Node.js, Zero-Python, `0` External Crates, `0` `unsafe`, `0` Compiler Warnings, `~1.1 MB` Single Binary)**  
+> **57 Static Prompt-Cache-Safe MCP Tools · 60/60 Release Unit Tests (`0.03 s`) · 9/9 Runtime Security Invariants · 59 Benchmarked Subsystems · Verified on Apple Silicon M4 Max, Linux x86_64/arm64, Airgapped Proxmox VE (`unshare -n env -i`) & Windows 11**
 
-## ⚛️ Wave-12 Highlights (`RSI-UNDERSTORY-045..048`)
-1. **`RSI-045` (`--vec-q4`) — 4-Bit Asymmetric Scalar Quantized Vector Index & HNSW-Lite Skip-List (`.okf.q4`)**: **`0.67 µs/1k`** (`2.69x` faster than `< 1.8 µs` SLA). Nibble-packed 4-bit vector search (`2x` smaller than Int8) with 2-layer skip navigation, `TenantZone` partitioning, and constant-time HMAC-SHA256 MAC.
-2. **`RSI-046` (`--pq-merkle-tree`) — Hierarchical XMSS-Lite Merkle Tree over Multi-Use Post-Quantum WOTS+ Keys**: **`188.29 µs/op`** (`1.17x` faster than `< 220 µs` SLA). 16-leaf binary FIPS 180-4 SHA-256 Merkle tree + auth-path verification under one reusable PQ root with fail-closed monotonic leaf index guard.
-3. **`RSI-047` (`--export-lakehouse`) — Deterministic SQLite/DuckDB/Parquet-Ready NDJSON Knowledge Lakehouse Exporter**: **`42.83 µs/op`** (`46.7x` faster than `< 2.0 ms` SLA). Exports typed NDJSON + SQL DDL zero-Python while automatically stripping `# [VAULT:*]` sections via zone allowlist.
-4. **`RSI-048` (`--zk-disclose`) — Zero-Knowledge Hash-Commitment Selective Disclosure Proof**: **`1.29 µs/op`** (`27.1x` faster than `< 35 µs` SLA). Generates and verifies salted SHA-256 Merkle inclusion proofs for individual OKF facts without exposing sibling leaves.
+## ⚛️ Upstream Sync (`#61`–`#63`, `#45`, `#50`) & Wave-13 Highlights (`RSI-UNDERSTORY-049..052`)
+1. **Upstream Security & Bugfix Sync (`--provider-guard`, `#61/#62/#63/#45`):** Credential-scoped SHA-256 `/v1/models` discovery cache rejecting `"not-needed"` (`#63`), fail-closed `LLM_API_HEADERS` JSON sanitizer blocking CRLF/NUL/hop-by-hop headers (`#62`), structured `DreamMutationOutcome { ok, status, steps, max_steps }` (`#61`), and FIPS SHA-256 constant-time profile auth (`#45`).
+2. **`RSI-049` (`--phrase-search`) — Roaring-Lite Compressed Posting Lists & Positional Boolean Phrase Engine (`.okf.roar`):** **`323.4 ns/op`** (`1.86x` faster than `< 600 ns` SLA) with strict `TenantZone` bitmasking prior to intersection.
+3. **`RSI-050` (`--branch-merge`) — Causal Event-Sourcing Ledger & 3-Way Semantic Branch Merge:** **`3.26 µs/op`** (`13.8x` faster than `< 45 µs` SLA) with Lamport SHA-256 hash chain and structured Issue `#61` outcome.
+4. **`RSI-051` (`--export-atlas`) — Zero-CDN Offline Interactive OKF Knowledge Graph Single-File HTML Atlas:** **`70.16 µs/op`** (`21.4x` faster than `< 1.5 ms` SLA) with Mermaid support (`#50`), strict CSP, XSS escaping & auto `# [VAULT:*]` strip.
+5. **`RSI-052` (`--vault-split`) — Constant-Time Shamir Secret-Sharing (`k`-of-`n` over `GF(256)`):** **`2.55 µs/op`** (`7.06x` faster than `< 18 µs` SLA), table-free cache-timing resistant Galois arithmetic + FIPS SHA-256 share commitments.
 
-## 🚀 Quickstart
-```bash
-curl -fsSL https://raw.githubusercontent.com/Master-MD/NALA-Understory-RS/main/install.sh | sh
-nala-understory-rs --standalone-check
-nala-understory-rs --vec-q4 "billing customer"
-nala-understory-rs --pq-merkle-tree
-nala-understory-rs --export-lakehouse
-nala-understory-rs --zk-disclose
-nala-understory-rs --self-audit --strict
-```
-
-## 🔐 Verified `v1.3.0-nala.6.6.6` FIPS 180-4 `SHA-256` Digests
-- `macos-arm64`: `07ebfce3d2c78f9221e9670f2c861212df5bafd253b71c585d90bebe3eb2ca50`
-- `macos-x86_64`: `6d7fc2a8b33b361a3c508d23e5cb199f7fa99b0d6da3a7b5e12f9015f837428b`
-- `linux-x86_64`: `4168c1524d1731c36b237a63e7365a261232c21feb9131536cbfb87b93a8f39b`
-- `linux-aarch64`: `d2656bb2b762cd39d00e2366ce6ab41c5d1c4bcd9373b60bda543a0a5a5f3b4a`
-- `windows-x86_64.exe`: `ee149913acac4ef42a5369809eeda98e66145052dfdea700aa51b7477658130d`
+## 🔐 Verified `v1.4.0-nala.6.6.6` FIPS 180-4 `SHA-256` Digests
+- `macos-arm64`: `957eab7ced92385185911145c040e552c7fa1899d1d4d2c722c1a0c3eefbbbdb`
+- `macos-x86_64`: `778c3eeb67d3f7b5db72c45c7bb0996c7d647a523272ffb9ec2e74ab843220b3`
+- `linux-x86_64`: `6963ecd65d36b6817c305d01f6da7ebf38dc3d65e949f8a02a53db316ea0c027`
+- `linux-aarch64`: `96eba244a36c8a79e4224cbd7c588e8aabbca1dfe932d93d672037970478c7ad`
+- `windows-x86_64.exe`: `21937be66037396378908d9f6d9f49b4dd9628a365d03aab4677fc9fc28be1e6`

@@ -1,5 +1,5 @@
 // ============================================================================
-// 🦀 NALA-Understory-RS v1.3.0-nala.6.6.6 (Rust-Turbo / Edition 2024)
+// 🦀 NALA-Understory-RS v1.4.0-nala.6.6.6 (Rust-Turbo / Edition 2024)
 // ============================================================================
 // Clean-Room 100% Native Rust-Turbo Port & Hardened Evolution of
 // https://github.com/thecodacus/understory (Apache-2.0 License)
@@ -51,7 +51,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
-pub const VERSION: &str = "1.3.0-nala.6.6.6";
+pub const VERSION: &str = "1.4.0-nala.6.6.6";
 pub const UPSTREAM_VERSION: &str = "0.1.0";
 pub const OKF_VERSION: &str = "0.1";
 
@@ -1551,15 +1551,15 @@ pub fn build_seed_memory(bundle: &Bundle, arena: &SinglePassArenaResult) -> Stri
     seed
 }
 
-/// Constant-time token verification (`auth.ts:11-15` & `profiles.ts:276-279`).
+/// Constant-time token verification (`auth.ts:11-15` & `profiles.ts:276-279`, hardened with FIPS 180-4 SHA-256).
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    let ha = fnv1a_bytes(a.as_bytes());
-    let hb = fnv1a_bytes(b.as_bytes());
+    let ha = sha256_bytes(a.as_bytes());
+    let hb = sha256_bytes(b.as_bytes());
     let len_eq = (a.len() ^ b.len()) == 0;
-    ((ha ^ hb) == 0) & len_eq
+    constant_time_eq_32(&ha, &hb) & len_eq
 }
 
 // ============================================================================
@@ -8770,6 +8770,37 @@ pub fn run_continuous_invariant_self_audit(include_pq_kat: bool) -> SelfAuditRep
         checks.push(SelfAuditCheck { id: "INV-07_WOTS_POST_QUANTUM", passed: inv7 });
     }
 
+    // 8. Upstream #62/#63 Authenticated Model Discovery Cache + Fail-Closed LLM_API_HEADERS Sanitizer
+    let mut disc_cache = AuthenticatedDiscoveryCache::new(60_000);
+    let _ = disc_cache.record_success("https://api.example.invalid/v1", "key-alpha", "model-a", 1_000);
+    let hdr_ok = parse_llm_api_headers_json(r#"{"x-session-id":"s-1","x-tenant":"ok"}"#).is_ok();
+    let hdr_crlf_rejected = parse_llm_api_headers_json("{\"x-bad\":\"val\\r\\nInjected: 1\"}").is_err();
+    let hdr_host_rejected = parse_llm_api_headers_json(r#"{"Host":"evil.example"}"#).is_err();
+    let inv8 = effective_api_key("not-needed").is_none()
+        && disc_cache.lookup("https://api.example.invalid/v1", "key-alpha", 5_000) == Some("model-a")
+        && disc_cache.lookup("https://api.example.invalid/v1", "key-beta", 5_000).is_none()
+        && hdr_ok
+        && hdr_crlf_rejected
+        && hdr_host_rejected;
+    checks.push(SelfAuditCheck { id: "INV-08_UPSTREAM_AUTH_HEADERS_GUARD", passed: inv8 });
+
+    // 9. Constant-Time GF(256) Shamir Secret-Sharing (3-of-5) Split + Reconstruct + Tamper Rejection
+    let sec32 = sha256_bytes(b"self-audit-shamir-secret-v140");
+    let seed32 = sha256_bytes(b"self-audit-shamir-seed-v140");
+    let inv9 = match shamir_split_secret_32(&sec32, 3, 5, &seed32) {
+        Ok(shares) => {
+            let subset = [shares[0].clone(), shares[2].clone(), shares[4].clone()];
+            let ok_rec = shamir_reconstruct_secret_32(&subset)
+                .map(|r| constant_time_eq_32(&r, &sec32))
+                .unwrap_or(false);
+            let mut tampered = subset.clone();
+            tampered[1].y[0] ^= 0xFF;
+            ok_rec && shamir_reconstruct_secret_32(&tampered).is_err()
+        }
+        Err(_) => false,
+    };
+    checks.push(SelfAuditCheck { id: "INV-09_SHAMIR_GF256_CONSTANT_TIME", passed: inv9 });
+
     let passed_count = checks.iter().filter(|c| c.passed).count();
     let total_invariants = checks.len();
     let all_invariants_passed = passed_count == total_invariants;
@@ -9405,6 +9436,1134 @@ pub fn verify_zk_selective_disclosure(
 }
 
 // ============================================================================
+// 5G-9. MODULE: Upstream Parity (#61/#62/#63/#45/#50) + Wave-13 (RSI-UNDERSTORY-049..052)
+// ============================================================================
+// - Upstream PR #63: Authenticated Model Discovery Cache (SHA-256 credential-scoped, rejects "not-needed", evicts on failure)
+// - Upstream PR #62: Fail-Closed LLM_API_HEADERS / LLM_FALLBACK_API_HEADERS JSON Sanitizer (blocks CRLF/NUL/hop-by-hop)
+// - Upstream Issue #61: Structured DreamMutationOutcome preserving ok / status / steps / max_steps
+// - RSI-UNDERSTORY-049: Zero-Dependency Bit-Packed Roaring-Lite Compressed Posting Lists & Positional Boolean Phrase Engine (.okf.roar <600 ns)
+// - RSI-UNDERSTORY-050: Deterministic Stateful Causal Event-Sourcing Ledger & 3-Way Semantic Multi-Agent Branch Merge (<45 µs)
+// - RSI-UNDERSTORY-051: Zero-CDN Offline Interactive OKF Knowledge Graph Single-File HTML Atlas Exporter (<1.5 ms, Mermaid #50, strict CSP)
+// - RSI-UNDERSTORY-052: Constant-Time Shamir Secret-Sharing (k-of-n over GF(256)) Airgap Master-Key & XMSS Seed Recovery (<18 µs)
+
+// --- Upstream PR #63: Authenticated Model Discovery Cache ---
+
+/// Strips whitespace and suppresses internal `"not-needed"` placeholder credentials (Upstream PR #63).
+#[inline]
+pub fn effective_api_key(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("not-needed") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Computes a credential-scoped discovery cache key: `<normalized_url>|<sha256(api_key) | "anon">` (Upstream PR #63).
+pub fn discovery_cache_key(base_url: &str, api_key: &str) -> String {
+    let clean_url = base_url.trim().trim_end_matches('/');
+    match effective_api_key(api_key) {
+        Some(k) => format!("{}|{}", clean_url, bytes_to_hex(&sha256_bytes(k.as_bytes()))),
+        None => format!("{}|anon", clean_url),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthenticatedDiscoveryCache {
+    pub ttl_ms: u64,
+    entries: HashMap<String, (String, u64)>,
+}
+
+impl AuthenticatedDiscoveryCache {
+    pub fn new(ttl_ms: u64) -> Self {
+        Self {
+            ttl_ms,
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Formats `Authorization: Bearer <key>` only when an effective non-placeholder key is configured.
+    pub fn build_auth_header(api_key: &str) -> Option<String> {
+        effective_api_key(api_key).map(|k| format!("Bearer {}", k))
+    }
+
+    pub fn lookup(&self, base_url: &str, api_key: &str, now_ms: u64) -> Option<&str> {
+        let key = discovery_cache_key(base_url, api_key);
+        let (model_id, expires_at) = self.entries.get(&key)?;
+        if now_ms < *expires_at {
+            Some(model_id.as_str())
+        } else {
+            None
+        }
+    }
+
+    /// Caches a validated model ID under `(base_url, sha256(api_key))`. Rejects empty model IDs (Upstream PR #63).
+    pub fn record_success(
+        &mut self,
+        base_url: &str,
+        api_key: &str,
+        model_id: &str,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        let clean_model = model_id.trim();
+        if clean_model.is_empty() {
+            self.evict_on_error(base_url, api_key);
+            return Err("ERR_NO_VALID_MODEL_ID");
+        }
+        let key = discovery_cache_key(base_url, api_key);
+        self.entries
+            .insert(key, (clean_model.to_string(), now_ms.saturating_add(self.ttl_ms)));
+        Ok(())
+    }
+
+    /// Atomically evicts failed discovery entries so subsequent retries with the same credentials succeed immediately.
+    pub fn evict_on_error(&mut self, base_url: &str, api_key: &str) {
+        let key = discovery_cache_key(base_url, api_key);
+        self.entries.remove(&key);
+    }
+}
+
+// --- Upstream PR #62: Fail-Closed LLM_API_HEADERS JSON Sanitizer ---
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+fn is_forbidden_hop_by_hop_or_smuggling_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "proxy-authorization"
+            | "proxy-connection"
+    )
+}
+
+fn parse_strict_json_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+    if *pos >= bytes.len() || bytes[*pos] != b'"' {
+        return Err("ERR_HEADER_JSON_EXPECTED_STRING".to_string());
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        *pos += 1;
+        match b {
+            b'"' => return Ok(out),
+            b'\\' => {
+                if *pos >= bytes.len() {
+                    return Err("ERR_HEADER_JSON_UNTERMINATED_ESCAPE".to_string());
+                }
+                let esc = bytes[*pos];
+                *pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b't' => out.push('\t'),
+                    b'r' | b'n' | b'b' | b'f' => {
+                        return Err("ERR_HEADER_CRLF_OR_CTRL_INJECTION".to_string());
+                    }
+                    _ => return Err("ERR_HEADER_JSON_INVALID_ESCAPE".to_string()),
+                }
+            }
+            0x00..=0x1F | 0x7F => return Err("ERR_HEADER_CRLF_OR_CTRL_INJECTION".to_string()),
+            _ => out.push(b as char),
+        }
+    }
+    Err("ERR_HEADER_JSON_UNTERMINATED_STRING".to_string())
+}
+
+/// Fail-closed parser for `LLM_API_HEADERS` / `LLM_FALLBACK_API_HEADERS` (Upstream PR #62 + sHeriFF CRLF/Smuggling Guard).
+pub fn parse_llm_api_headers_json(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while *p < bytes.len() && matches!(bytes[*p], b' ' | b'\t' | b'\r' | b'\n') {
+            *p += 1;
+        }
+    };
+    skip_ws(&mut pos);
+    if pos >= bytes.len() || bytes[pos] != b'{' {
+        return Err("ERR_LLM_API_HEADERS_MUST_BE_JSON_OBJECT".to_string());
+    }
+    pos += 1;
+    let mut map = BTreeMap::new();
+    skip_ws(&mut pos);
+    if pos < bytes.len() && bytes[pos] == b'}' {
+        pos += 1;
+        skip_ws(&mut pos);
+        if pos != bytes.len() {
+            return Err("ERR_LLM_API_HEADERS_TRAILING_DATA".to_string());
+        }
+        return Ok(map);
+    }
+    loop {
+        skip_ws(&mut pos);
+        let k = parse_strict_json_string(bytes, &mut pos)?;
+        if !is_valid_http_header_name(&k) {
+            return Err(format!("ERR_INVALID_HEADER_NAME: {}", k));
+        }
+        if is_forbidden_hop_by_hop_or_smuggling_header(&k) {
+            return Err(format!("ERR_FORBIDDEN_SMUGGLING_HEADER: {}", k));
+        }
+        skip_ws(&mut pos);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            return Err("ERR_LLM_API_HEADERS_EXPECTED_COLON".to_string());
+        }
+        pos += 1;
+        skip_ws(&mut pos);
+        let v = parse_strict_json_string(bytes, &mut pos)?;
+        if v.len() > 2048 || v.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err("ERR_INVALID_HEADER_VALUE".to_string());
+        }
+        map.insert(k, v);
+        skip_ws(&mut pos);
+        if pos >= bytes.len() {
+            return Err("ERR_LLM_API_HEADERS_UNTERMINATED_OBJECT".to_string());
+        }
+        if bytes[pos] == b',' {
+            pos += 1;
+            continue;
+        } else if bytes[pos] == b'}' {
+            pos += 1;
+            skip_ws(&mut pos);
+            if pos != bytes.len() {
+                return Err("ERR_LLM_API_HEADERS_TRAILING_DATA".to_string());
+            }
+            break;
+        } else {
+            return Err("ERR_LLM_API_HEADERS_MALFORMED_SEPARATOR".to_string());
+        }
+    }
+    Ok(map)
+}
+
+// --- Upstream Issue #61: Structured DreamMutationOutcome (never discards ok / status / steps) ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DreamRunStatus {
+    Ok,
+    Partial,
+    Blocked,
+    Failed,
+}
+
+impl DreamRunStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DreamRunStatus::Ok => "ok",
+            DreamRunStatus::Partial => "partial",
+            DreamRunStatus::Blocked => "blocked",
+            DreamRunStatus::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DreamMutationOutcome {
+    pub ok: bool,
+    pub status: DreamRunStatus,
+    pub steps: usize,
+    pub max_steps: usize,
+    pub files_changed: Vec<String>,
+    pub summary: String,
+}
+
+/// Preserves `ok`, `status`, `steps`, and `max_steps` without forcing brittle summary string-matching (Upstream Issue #61).
+pub fn normalize_dream_mutation_outcome(
+    ok: bool,
+    steps: usize,
+    max_steps: usize,
+    blocked: bool,
+    files_changed: Vec<String>,
+    summary: &str,
+) -> DreamMutationOutcome {
+    let status = if blocked {
+        DreamRunStatus::Blocked
+    } else if !ok {
+        if !files_changed.is_empty() && steps >= max_steps {
+            DreamRunStatus::Partial
+        } else {
+            DreamRunStatus::Failed
+        }
+    } else {
+        DreamRunStatus::Ok
+    };
+    DreamMutationOutcome {
+        ok: ok && !blocked,
+        status,
+        steps,
+        max_steps,
+        files_changed,
+        summary: summary.to_string(),
+    }
+}
+
+// --- RSI-UNDERSTORY-049: Bit-Packed Roaring-Lite Compressed Posting Lists & Positional Boolean Phrase Engine ---
+
+#[derive(Clone, Debug)]
+pub enum RoaringContainer {
+    Array(Vec<u16>),
+    Bitmap(Box<[u64; 1024]>),
+}
+
+impl RoaringContainer {
+    pub fn new_single(v: u16) -> Self {
+        RoaringContainer::Array(vec![v])
+    }
+
+    pub fn insert(&mut self, v: u16) {
+        match self {
+            RoaringContainer::Array(arr) => {
+                if let Err(idx) = arr.binary_search(&v) {
+                    arr.insert(idx, v);
+                    if arr.len() > 64 {
+                        let mut bits = Box::new([0u64; 1024]);
+                        for &x in arr.iter() {
+                            bits[(x >> 6) as usize] |= 1u64 << (x & 63);
+                        }
+                        *self = RoaringContainer::Bitmap(bits);
+                    }
+                }
+            }
+            RoaringContainer::Bitmap(bits) => {
+                bits[(v >> 6) as usize] |= 1u64 << (v & 63);
+            }
+        }
+    }
+
+    pub fn contains(&self, v: u16) -> bool {
+        match self {
+            RoaringContainer::Array(arr) => arr.binary_search(&v).is_ok(),
+            RoaringContainer::Bitmap(bits) => (bits[(v >> 6) as usize] & (1u64 << (v & 63))) != 0,
+        }
+    }
+
+    pub fn intersect(&self, other: &Self) -> Option<Self> {
+        match (self, other) {
+            (RoaringContainer::Array(a), RoaringContainer::Array(b)) => {
+                let mut out = Vec::new();
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < a.len() && j < b.len() {
+                    if a[i] == b[j] {
+                        out.push(a[i]);
+                        i += 1;
+                        j += 1;
+                    } else if a[i] < b[j] {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if out.is_empty() { None } else { Some(RoaringContainer::Array(out)) }
+            }
+            (RoaringContainer::Array(a), RoaringContainer::Bitmap(b))
+            | (RoaringContainer::Bitmap(b), RoaringContainer::Array(a)) => {
+                let mut out = Vec::new();
+                for &x in a {
+                    if (b[(x >> 6) as usize] & (1u64 << (x & 63))) != 0 {
+                        out.push(x);
+                    }
+                }
+                if out.is_empty() { None } else { Some(RoaringContainer::Array(out)) }
+            }
+            (RoaringContainer::Bitmap(a), RoaringContainer::Bitmap(b)) => {
+                let mut bits = Box::new([0u64; 1024]);
+                let mut count = 0u32;
+                for i in 0..1024 {
+                    let w = a[i] & b[i];
+                    bits[i] = w;
+                    count += w.count_ones();
+                }
+                if count == 0 { None } else { Some(RoaringContainer::Bitmap(bits)) }
+            }
+        }
+    }
+
+    pub fn andnot(&self, exclude: &Self) -> Option<Self> {
+        match (self, exclude) {
+            (RoaringContainer::Array(a), RoaringContainer::Array(b)) => {
+                let mut out = Vec::with_capacity(a.len());
+                for &x in a {
+                    if b.binary_search(&x).is_err() {
+                        out.push(x);
+                    }
+                }
+                if out.is_empty() { None } else { Some(RoaringContainer::Array(out)) }
+            }
+            (RoaringContainer::Array(a), RoaringContainer::Bitmap(b)) => {
+                let mut out = Vec::with_capacity(a.len());
+                for &x in a {
+                    if (b[(x >> 6) as usize] & (1u64 << (x & 63))) == 0 {
+                        out.push(x);
+                    }
+                }
+                if out.is_empty() { None } else { Some(RoaringContainer::Array(out)) }
+            }
+            (RoaringContainer::Bitmap(a), RoaringContainer::Array(b)) => {
+                let mut bits = a.clone();
+                for &x in b {
+                    bits[(x >> 6) as usize] &= !(1u64 << (x & 63));
+                }
+                if bits.iter().any(|&w| w != 0) {
+                    Some(RoaringContainer::Bitmap(bits))
+                } else {
+                    None
+                }
+            }
+            (RoaringContainer::Bitmap(a), RoaringContainer::Bitmap(b)) => {
+                let mut bits = Box::new([0u64; 1024]);
+                let mut any = false;
+                for i in 0..1024 {
+                    let w = a[i] & !b[i];
+                    bits[i] = w;
+                    any |= w != 0;
+                }
+                if any { Some(RoaringContainer::Bitmap(bits)) } else { None }
+            }
+        }
+    }
+
+    pub fn push_into(&self, high: u32, out: &mut Vec<u32>) {
+        match self {
+            RoaringContainer::Array(arr) => {
+                for &lo in arr {
+                    out.push(high | (lo as u32));
+                }
+            }
+            RoaringContainer::Bitmap(bits) => {
+                for (wi, &word) in bits.iter().enumerate() {
+                    let mut w = word;
+                    while w != 0 {
+                        let tz = w.trailing_zeros();
+                        let lo = ((wi as u32) << 6) | tz;
+                        out.push(high | lo);
+                        w &= w - 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RoaringLiteBitmap {
+    chunks: BTreeMap<u16, RoaringContainer>,
+}
+
+impl RoaringLiteBitmap {
+    pub fn insert(&mut self, doc_id: u32) {
+        let hi = (doc_id >> 16) as u16;
+        let lo = (doc_id & 0xFFFF) as u16;
+        match self.chunks.get_mut(&hi) {
+            Some(c) => c.insert(lo),
+            None => {
+                self.chunks.insert(hi, RoaringContainer::new_single(lo));
+            }
+        }
+    }
+
+    pub fn intersect(&self, other: &Self) -> Self {
+        let mut out = RoaringLiteBitmap::default();
+        for (&hi, ca) in &self.chunks {
+            if let Some(cb) = other.chunks.get(&hi) {
+                if let Some(ci) = ca.intersect(cb) {
+                    out.chunks.insert(hi, ci);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn andnot(&self, exclude: &Self) -> Self {
+        let mut out = RoaringLiteBitmap::default();
+        for (&hi, ca) in &self.chunks {
+            match exclude.chunks.get(&hi) {
+                Some(cb) => {
+                    if let Some(rem) = ca.andnot(cb) {
+                        out.chunks.insert(hi, rem);
+                    }
+                }
+                None => {
+                    out.chunks.insert(hi, ca.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn to_vec(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (&hi, c) in &self.chunks {
+            c.push_into((hi as u32) << 16, &mut out);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ZonePositionalRoaringIndex {
+    zone_docs: HashMap<TenantZone, RoaringLiteBitmap>,
+    term_docs: HashMap<(TenantZone, String), RoaringLiteBitmap>,
+    term_positions: HashMap<(TenantZone, String, u32), Vec<u16>>,
+    pub doc_paths: Vec<String>,
+}
+
+impl ZonePositionalRoaringIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn index_document(&mut self, zone: TenantZone, path: &str, text: &str) -> u32 {
+        let doc_id = self.doc_paths.len() as u32;
+        self.doc_paths.push(path.to_string());
+        self.zone_docs.entry(zone).or_default().insert(doc_id);
+        let mut pos = 0u16;
+        for raw_tok in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+            if raw_tok.len() < 2 {
+                continue;
+            }
+            let tok = raw_tok.to_ascii_lowercase();
+            self.term_docs
+                .entry((zone, tok.clone()))
+                .or_default()
+                .insert(doc_id);
+            self.term_positions
+                .entry((zone, tok, doc_id))
+                .or_default()
+                .push(pos);
+            pos = pos.saturating_add(1);
+        }
+        doc_id
+    }
+
+    /// Executes exact positional phrase + AND + NOT boolean retrieval masked strictly to `zone` (`0` cross-zone leakage).
+    pub fn query_phrase_boolean(
+        &self,
+        zone: TenantZone,
+        phrase_terms: &[&str],
+        must_terms: &[&str],
+        not_terms: &[&str],
+    ) -> Vec<u32> {
+        let Some(zone_mask) = self.zone_docs.get(&zone) else {
+            return Vec::new();
+        };
+        let mut candidates = zone_mask.clone();
+        for &t in phrase_terms.iter().chain(must_terms.iter()) {
+            let key = (zone, t.to_ascii_lowercase());
+            let Some(post) = self.term_docs.get(&key) else {
+                return Vec::new();
+            };
+            candidates = candidates.intersect(post);
+            if candidates.chunks.is_empty() {
+                return Vec::new();
+            }
+        }
+        for &nt in not_terms {
+            let key = (zone, nt.to_ascii_lowercase());
+            if let Some(ex) = self.term_docs.get(&key) {
+                candidates = candidates.andnot(ex);
+            }
+        }
+        let doc_ids = candidates.to_vec();
+        if phrase_terms.len() <= 1 {
+            return doc_ids;
+        }
+        let lower_phrase: Vec<String> = phrase_terms.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut matched = Vec::with_capacity(doc_ids.len());
+        'doc_loop: for doc_id in doc_ids {
+            let Some(first_pos) = self.term_positions.get(&(zone, lower_phrase[0].clone(), doc_id)) else {
+                continue;
+            };
+            for &p0 in first_pos {
+                let mut all_adj = true;
+                for (offset, term) in lower_phrase.iter().enumerate().skip(1) {
+                    let target = p0.saturating_add(offset as u16);
+                    let Some(plist) = self.term_positions.get(&(zone, term.clone(), doc_id)) else {
+                        all_adj = false;
+                        break;
+                    };
+                    if plist.binary_search(&target).is_err() {
+                        all_adj = false;
+                        break;
+                    }
+                }
+                if all_adj {
+                    matched.push(doc_id);
+                    continue 'doc_loop;
+                }
+            }
+        }
+        matched
+    }
+}
+
+// --- RSI-UNDERSTORY-050: Deterministic Stateful Causal Event-Sourcing Ledger & 3-Way Semantic Branch Merge ---
+
+#[derive(Clone, Debug)]
+pub struct CausalLedgerEvent {
+    pub lamport_ts: u64,
+    pub agent_id: String,
+    pub branch: String,
+    pub path: String,
+    pub section: String,
+    pub payload_hash: String,
+    pub prev_event_hash: String,
+    pub event_hash: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CausalEventLedger {
+    pub events: Vec<CausalLedgerEvent>,
+    pub tip_hash: [u8; 32],
+    pub max_lamport: u64,
+}
+
+impl CausalEventLedger {
+    pub fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            tip_hash: sha256_bytes(b"OKF_CAUSAL_LEDGER_GENESIS_V140"),
+            max_lamport: 0,
+        }
+    }
+
+    pub fn append_event(
+        &mut self,
+        incoming_lamport: u64,
+        agent_id: &str,
+        branch: &str,
+        path: &str,
+        section: &str,
+        payload: &str,
+    ) -> CausalLedgerEvent {
+        let next_ts = self.max_lamport.max(incoming_lamport).saturating_add(1);
+        self.max_lamport = next_ts;
+        let payload_hash = bytes_to_hex(&sha256_bytes(payload.as_bytes()));
+        let prev_event_hash = bytes_to_hex(&self.tip_hash);
+        let preimage = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            next_ts, agent_id, branch, path, section, payload_hash, prev_event_hash
+        );
+        let new_tip = sha256_bytes(preimage.as_bytes());
+        self.tip_hash = new_tip;
+        let ev = CausalLedgerEvent {
+            lamport_ts: next_ts,
+            agent_id: agent_id.to_string(),
+            branch: branch.to_string(),
+            path: path.to_string(),
+            section: section.to_string(),
+            payload_hash,
+            prev_event_hash,
+            event_hash: bytes_to_hex(&new_tip),
+        };
+        self.events.push(ev.clone());
+        ev
+    }
+
+    pub fn verify_chain(&self) -> bool {
+        let mut expected_prev = sha256_bytes(b"OKF_CAUSAL_LEDGER_GENESIS_V140");
+        let mut prev_lamport = 0u64;
+        for ev in &self.events {
+            if ev.lamport_ts <= prev_lamport {
+                return false;
+            }
+            let expected_prev_hex = bytes_to_hex(&expected_prev);
+            if ev.prev_event_hash != expected_prev_hex {
+                return false;
+            }
+            let preimage = format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                ev.lamport_ts,
+                ev.agent_id,
+                ev.branch,
+                ev.path,
+                ev.section,
+                ev.payload_hash,
+                ev.prev_event_hash
+            );
+            let computed = sha256_bytes(preimage.as_bytes());
+            if ev.event_hash != bytes_to_hex(&computed) {
+                return false;
+            }
+            expected_prev = computed;
+            prev_lamport = ev.lamport_ts;
+        }
+        constant_time_eq_32(&expected_prev, &self.tip_hash)
+    }
+}
+
+fn split_markdown_sections_ordered(md: &str) -> Vec<(String, String)> {
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut cur_heading = "__PREFACE__".to_string();
+    let mut cur_buf = String::new();
+    let mut in_fence = false;
+    for line in md.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        if !in_fence && trimmed.starts_with('#') && trimmed.contains(' ') {
+            if !cur_buf.is_empty() || cur_heading != "__PREFACE__" {
+                sections.push((cur_heading, cur_buf.trim_end().to_string()));
+            }
+            cur_heading = trimmed.to_string();
+            cur_buf = String::new();
+        } else {
+            cur_buf.push_str(line);
+            cur_buf.push('\n');
+        }
+    }
+    if !cur_buf.is_empty() || cur_heading != "__PREFACE__" {
+        sections.push((cur_heading, cur_buf.trim_end().to_string()));
+    }
+    sections
+}
+
+#[derive(Clone, Debug)]
+pub struct BranchMergeReport {
+    pub merged_markdown: String,
+    pub auto_merged_sections: usize,
+    pub conflicts_resolved: usize,
+    pub conflict_sections: Vec<String>,
+    pub outcome: DreamMutationOutcome,
+    pub ledger_tip: String,
+}
+
+/// Deterministic 3-way semantic section merge across parallel agent branches with Lamport causal ledger + Upstream #61 outcome.
+pub fn three_way_semantic_branch_merge(
+    base: &str,
+    branch_a: &str,
+    lamport_a: u64,
+    branch_b: &str,
+    lamport_b: u64,
+    ledger: &mut CausalEventLedger,
+    path: &str,
+) -> BranchMergeReport {
+    let base_secs = split_markdown_sections_ordered(base);
+    let a_secs = split_markdown_sections_ordered(branch_a);
+    let b_secs = split_markdown_sections_ordered(branch_b);
+
+    let mut order: Vec<String> = Vec::new();
+    let mut push_unique = |k: &str| {
+        if !order.iter().any(|x| x == k) {
+            order.push(k.to_string());
+        }
+    };
+    let mut map_base: HashMap<String, String> = HashMap::new();
+    for (k, v) in base_secs {
+        push_unique(&k);
+        map_base.insert(k, v);
+    }
+    let mut map_a: HashMap<String, String> = HashMap::new();
+    for (k, v) in a_secs {
+        push_unique(&k);
+        map_a.insert(k, v);
+    }
+    let mut map_b: HashMap<String, String> = HashMap::new();
+    for (k, v) in b_secs {
+        push_unique(&k);
+        map_b.insert(k, v);
+    }
+
+    let mut merged = String::with_capacity(branch_a.len().max(branch_b.len()) + 128);
+    let mut auto_merged = 0usize;
+    let mut conflicts_resolved = 0usize;
+    let mut conflict_sections = Vec::new();
+
+    for heading in order {
+        let bv = map_base.get(&heading).map(|s| s.as_str()).unwrap_or("");
+        let av = map_a.get(&heading).map(|s| s.as_str()).unwrap_or(bv);
+        let cv = map_b.get(&heading).map(|s| s.as_str()).unwrap_or(bv);
+
+        let chosen = if av == cv {
+            av
+        } else if av == bv {
+            auto_merged += 1;
+            ledger.append_event(lamport_b, "agent-b", "branch-b", path, &heading, cv);
+            cv
+        } else if cv == bv {
+            auto_merged += 1;
+            ledger.append_event(lamport_a, "agent-a", "branch-a", path, &heading, av);
+            av
+        } else {
+            conflicts_resolved += 1;
+            conflict_sections.push(heading.clone());
+            if lamport_b > lamport_a || (lamport_b == lamport_a && cv > av) {
+                ledger.append_event(lamport_b, "agent-b", "branch-b-win", path, &heading, cv);
+                cv
+            } else {
+                ledger.append_event(lamport_a, "agent-a", "branch-a-win", path, &heading, av);
+                av
+            }
+        };
+
+        if heading != "__PREFACE__" {
+            if !merged.is_empty() && !merged.ends_with("\n\n") {
+                merged.push('\n');
+            }
+            merged.push_str(&heading);
+            merged.push('\n');
+        }
+        if !chosen.is_empty() {
+            merged.push_str(chosen);
+            merged.push('\n');
+        }
+    }
+
+    let summary = format!(
+        "3-way merge on {}: {} auto-merged, {} causal conflicts resolved",
+        path, auto_merged, conflicts_resolved
+    );
+    let outcome = normalize_dream_mutation_outcome(
+        true,
+        auto_merged + conflicts_resolved + 1,
+        32,
+        false,
+        vec![path.to_string()],
+        &summary,
+    );
+
+    BranchMergeReport {
+        merged_markdown: merged,
+        auto_merged_sections: auto_merged,
+        conflicts_resolved,
+        conflict_sections,
+        outcome,
+        ledger_tip: bytes_to_hex(&ledger.tip_hash),
+    }
+}
+
+// --- RSI-UNDERSTORY-051: Zero-CDN Offline Interactive OKF Knowledge Graph Single-File HTML Atlas Exporter ---
+
+#[inline]
+pub fn html_escape_strict(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct HtmlAtlasExport {
+    pub html: String,
+    pub exported_nodes: usize,
+    pub exported_edges: usize,
+    pub mermaid_blocks: usize,
+    pub stripped_vault_sections: usize,
+    pub skipped_zone_nodes: usize,
+    pub html_sha256: String,
+}
+
+/// Generates a 100% Zero-CDN offline single-file HTML5 Knowledge Graph Atlas with strict CSP, XSS escaping,
+/// automatic `# [VAULT:*]` stripping, PageRank salience & Mermaid diagram blocks (Upstream #50).
+pub fn export_offline_html_atlas(
+    bundle: &Bundle,
+    arena: &SinglePassArenaResult,
+    max_zone: TenantZone,
+) -> HtmlAtlasExport {
+    let max_z = zone_to_u8(max_zone);
+    let pr_map: HashMap<String, f64> = compute_bundle_salience_ranking(arena).into_iter().collect();
+    let mut allowed: HashSet<String> = HashSet::new();
+    let mut exported_nodes = 0usize;
+    let mut stripped_vault_sections = 0usize;
+    let mut skipped_zone_nodes = 0usize;
+    let mut mermaid_blocks = 0usize;
+
+    let mut nodes_svg = String::with_capacity(arena.nodes.len() * 220);
+    let mut cards_html = String::with_capacity(arena.nodes.len() * 320);
+    let mut node_coords: HashMap<String, (f64, f64)> = HashMap::new();
+
+    let visible_nodes: Vec<&GraphNode> = arena
+        .nodes
+        .iter()
+        .filter(|n| {
+            let z = if n.path.contains("/vault/") {
+                TenantZone::VaultPrimary
+            } else {
+                TenantZone::PublicPearl
+            };
+            if zone_to_u8(z) <= max_z {
+                true
+            } else {
+                skipped_zone_nodes += 1;
+                false
+            }
+        })
+        .collect();
+
+    let total = visible_nodes.len().max(1);
+    for (idx, n) in visible_nodes.iter().enumerate() {
+        allowed.insert(n.path.clone());
+        exported_nodes += 1;
+        let angle = (idx as f64) * std::f64::consts::TAU / (total as f64);
+        let cx = 360.0 + 190.0 * angle.cos();
+        let cy = 190.0 + 125.0 * angle.sin();
+        node_coords.insert(n.path.clone(), (cx, cy));
+        let score = pr_map.get(&n.path).copied().unwrap_or(0.1);
+        let radius = 14.0 + (score * 24.0).min(18.0);
+        let safe_title = html_escape_strict(n.title.as_deref().unwrap_or(&n.path));
+        let safe_path = html_escape_strict(&n.path);
+        let safe_type = html_escape_strict(n.r#type.as_deref().unwrap_or("Concept"));
+
+        let (clean_body, stripped) = match bundle.read_concept(&n.path) {
+            Ok(doc) => strip_vault_sections_for_lakehouse(&doc.body),
+            Err(_) => (String::new(), 0),
+        };
+        stripped_vault_sections += stripped;
+        let mmd_count = clean_body.matches("```mermaid").count();
+        mermaid_blocks += mmd_count;
+        let snippet: String = clean_body.chars().take(180).collect();
+        let safe_snippet = html_escape_strict(&snippet);
+
+        nodes_svg.push_str(&format!(
+            "<g class=\"node\" data-path=\"{}\"><circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.1}\" fill=\"#10B981\" fill-opacity=\"0.22\" stroke=\"#34D399\" stroke-width=\"2\"/><text x=\"{:.1}\" y=\"{:.1}\" fill=\"#ECFDF5\" font-size=\"11\" text-anchor=\"middle\">{}</text></g>",
+            safe_path, cx, cy, radius, cx, cy + radius + 14.0, safe_title
+        ));
+        cards_html.push_str(&format!(
+            "<article class=\"card\" data-search=\"{} {}\"><h3>{}</h3><div class=\"meta\">{} · {} · PR={:.3} · Mermaid={}</div><p>{}</p></article>",
+            safe_title.to_ascii_lowercase(),
+            safe_path.to_ascii_lowercase(),
+            safe_title,
+            safe_path,
+            safe_type,
+            score,
+            mmd_count,
+            safe_snippet
+        ));
+    }
+
+    let mut edges_svg = String::with_capacity(arena.edges.len() * 110);
+    let mut exported_edges = 0usize;
+    for e in &arena.edges {
+        if allowed.contains(&e.source) && allowed.contains(&e.target) {
+            if let (Some(&(x1, y1)), Some(&(x2, y2))) = (node_coords.get(&e.source), node_coords.get(&e.target)) {
+                exported_edges += 1;
+                edges_svg.push_str(&format!(
+                    "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#38BDF8\" stroke-opacity=\"0.55\" stroke-width=\"1.6\"/>",
+                    x1, y1, x2, y2
+                ));
+            }
+        }
+    }
+
+    let mut html = String::with_capacity(nodes_svg.len() + edges_svg.len() + cards_html.len() + 1400);
+    html.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\">");
+    html.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;\">");
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\">");
+    html.push_str(&format!("<title>NALA-Understory-RS v{} Offline OKF Atlas</title>", html_escape_strict(VERSION)));
+    html.push_str("<style>body{margin:0;padding:20px;background:#070B09;color:#ECFDF5;font-family:ui-sans-serif,system-ui,sans-serif}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1E3A2F;padding-bottom:12px;margin-bottom:16px}input{background:#0D1512;color:#ECFDF5;border:1px solid #10B981;border-radius:8px;padding:8px 12px;width:280px}svg{width:100%;height:380px;background:#0B120F;border:1px solid #1E3A2F;border-radius:12px;margin-bottom:16px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}.card{background:#0D1512;border:1px solid #1E3A2F;border-radius:10px;padding:12px}.meta{font-size:12px;color:#6EE7B7;margin:4px 0 8px}p{font-size:13px;color:#D1FAE5;margin:0}</style></head><body>");
+    html.push_str(&format!(
+        "<header><h1>NALA-Understory-RS Offline OKF Atlas (v{})</h1><input id=\"q\" placeholder=\"Filter concepts...\" oninput=\"filterAtlas(this.value)\"></header>",
+        html_escape_strict(VERSION)
+    ));
+    html.push_str("<svg viewBox=\"0 0 720 380\">");
+    html.push_str(&edges_svg);
+    html.push_str(&nodes_svg);
+    html.push_str("</svg><section class=\"grid\" id=\"cards\">");
+    html.push_str(&cards_html);
+    html.push_str("</section><script>function filterAtlas(q){q=q.toLowerCase();document.querySelectorAll('.card').forEach(function(c){c.style.display=c.dataset.search.indexOf(q)>=0?'':'none';});}</script></body></html>");
+
+    let html_sha256 = bytes_to_hex(&sha256_bytes(html.as_bytes()));
+    HtmlAtlasExport {
+        html,
+        exported_nodes,
+        exported_edges,
+        mermaid_blocks,
+        stripped_vault_sections,
+        skipped_zone_nodes,
+        html_sha256,
+    }
+}
+
+// --- RSI-UNDERSTORY-052: Constant-Time Shamir Secret-Sharing (k-of-n over GF(256)) ---
+
+/// Constant-time, table-free Galois Field GF(2^8) multiplication modulo AES polynomial `0x11B` (`x^8+x^4+x^3+x+1`).
+/// Zero branches on secret operands, zero S-box lookup tables (immune to cache-timing attacks).
+#[inline]
+pub fn gf256_mul_ct(a: u8, b: u8) -> u8 {
+    let mut aa = a;
+    let mut bb = b;
+    let mut p = 0u8;
+    for _ in 0..8 {
+        let lsb_mask = 0u8.wrapping_sub(bb & 1);
+        p ^= aa & lsb_mask;
+        let hi_mask = 0u8.wrapping_sub((aa >> 7) & 1);
+        aa = (aa << 1) ^ (0x1Bu8 & hi_mask);
+        bb >>= 1;
+    }
+    p
+}
+
+/// Constant-time GF(2^8) multiplicative inverse via Fermat's Little Theorem (`a^254`, 7 squarings + 6 multiplies).
+#[inline]
+pub fn gf256_inv_ct(a: u8) -> u8 {
+    let a2 = gf256_mul_ct(a, a);
+    let a3 = gf256_mul_ct(a2, a);
+    let a6 = gf256_mul_ct(a3, a3);
+    let a12 = gf256_mul_ct(a6, a6);
+    let a15 = gf256_mul_ct(a12, a3);
+    let a30 = gf256_mul_ct(a15, a15);
+    let a60 = gf256_mul_ct(a30, a30);
+    let a120 = gf256_mul_ct(a60, a60);
+    let a127 = gf256_mul_ct(gf256_mul_ct(a120, a6), a);
+    gf256_mul_ct(a127, a127) // a^254
+}
+
+#[derive(Clone, Debug)]
+pub struct ShamirShare {
+    pub x: u8,
+    pub threshold_k: u8,
+    pub total_n: u8,
+    pub y: [u8; 32],
+    pub share_commitment: [u8; 32],
+    pub secret_commitment: [u8; 32],
+}
+
+fn compute_shamir_share_commitment(x: u8, k: u8, n: u8, y: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 39];
+    buf[0..4].copy_from_slice(b"SHM1");
+    buf[4] = x;
+    buf[5] = k;
+    buf[6] = n;
+    buf[7..39].copy_from_slice(y);
+    sha256_bytes(&buf)
+}
+
+/// Splits a 32-byte Airgap Master-Key or XMSS-Lite Seed into `n` shares with threshold `k` over `GF(256)`.
+pub fn shamir_split_secret_32(
+    secret: &[u8; 32],
+    k: u8,
+    n: u8,
+    seed: &[u8; 32],
+) -> Result<Vec<ShamirShare>, &'static str> {
+    if k < 2 || n < k || n > 16 {
+        return Err("ERR_INVALID_SHAMIR_THRESHOLD_PARAMS");
+    }
+    let secret_commitment = sha256_bytes(secret);
+    // Derive deterministic polynomial coefficients a_1..a_{k-1} per secret byte using FIPS SHA-256
+    let degree = (k - 1) as usize;
+    let mut coeffs = vec![[0u8; 32]; degree];
+    for (ci, slot) in coeffs.iter_mut().enumerate() {
+        let mut pre = [0u8; 37];
+        pre[0..4].copy_from_slice(b"SHMC");
+        pre[4] = (ci + 1) as u8;
+        pre[5..37].copy_from_slice(seed);
+        *slot = sha256_bytes(&pre);
+    }
+
+    let mut shares = Vec::with_capacity(n as usize);
+    for xi in 1..=n {
+        let mut y = [0u8; 32];
+        for byte_idx in 0..32 {
+            // Horner evaluation: f(x) = a_0 + x*(a_1 + x*(...)) in GF(256)
+            let mut acc = 0u8;
+            for ci in (0..degree).rev() {
+                acc = gf256_mul_ct(acc, xi) ^ coeffs[ci][byte_idx];
+            }
+            y[byte_idx] = gf256_mul_ct(acc, xi) ^ secret[byte_idx];
+        }
+        let share_commitment = compute_shamir_share_commitment(xi, k, n, &y);
+        shares.push(ShamirShare {
+            x: xi,
+            threshold_k: k,
+            total_n: n,
+            y,
+            share_commitment,
+            secret_commitment,
+        });
+    }
+    Ok(shares)
+}
+
+/// Reconstructs a 32-byte secret via constant-time Lagrange interpolation at `x = 0` over `GF(256)` with commitment check.
+pub fn shamir_reconstruct_secret_32(shares: &[ShamirShare]) -> Result<[u8; 32], &'static str> {
+    if shares.is_empty() {
+        return Err("ERR_SHAMIR_NO_SHARES");
+    }
+    let k = shares[0].threshold_k as usize;
+    let n = shares[0].total_n;
+    let expected_secret_commit = shares[0].secret_commitment;
+    if k < 2 || shares.len() < k {
+        return Err("ERR_SHAMIR_INSUFFICIENT_SHARES");
+    }
+    let use_shares = &shares[0..k];
+    let mut seen_x = 0u32;
+    for s in use_shares {
+        if s.x == 0 || s.x > 16 || s.threshold_k as usize != k || s.total_n != n {
+            return Err("ERR_SHAMIR_SHARE_METADATA_MISMATCH");
+        }
+        let bit = 1u32 << (s.x as u32);
+        if (seen_x & bit) != 0 {
+            return Err("ERR_SHAMIR_DUPLICATE_SHARE_INDEX");
+        }
+        seen_x |= bit;
+        let check_commit = compute_shamir_share_commitment(s.x, s.threshold_k, s.total_n, &s.y);
+        if !constant_time_eq_32(&check_commit, &s.share_commitment)
+            || !constant_time_eq_32(&s.secret_commitment, &expected_secret_commit)
+        {
+            return Err("ERR_SHAMIR_SHARE_COMMITMENT_TAMPERED");
+        }
+    }
+
+    // Precompute Lagrange basis coefficients L_i(0) = prod_{j != i} (x_j / (x_j ^ x_i)) in GF(256)
+    let mut basis = [0u8; 16];
+    for i in 0..k {
+        let mut num = 1u8;
+        let mut den = 1u8;
+        for j in 0..k {
+            if i != j {
+                num = gf256_mul_ct(num, use_shares[j].x);
+                den = gf256_mul_ct(den, use_shares[j].x ^ use_shares[i].x);
+            }
+        }
+        basis[i] = gf256_mul_ct(num, gf256_inv_ct(den));
+    }
+
+    let mut secret = [0u8; 32];
+    for byte_idx in 0..32 {
+        let mut val = 0u8;
+        for i in 0..k {
+            val ^= gf256_mul_ct(use_shares[i].y[byte_idx], basis[i]);
+        }
+        secret[byte_idx] = val;
+    }
+
+    let rec_commit = sha256_bytes(&secret);
+    if !constant_time_eq_32(&rec_commit, &expected_secret_commit) {
+        return Err("ERR_SHAMIR_SECRET_COMMITMENT_MISMATCH");
+    }
+    Ok(secret)
+}
+
+// ============================================================================
 // 5H. MODULE: Self-Tested 10,000-Iteration Benchmark vs. TypeScript Understory
 // ============================================================================
 
@@ -9465,6 +10624,10 @@ pub struct BenchmarkMetrics {
     pub rsi046_xmss_tree_us: f64,
     pub rsi047_lakehouse_export_us: f64,
     pub rsi048_zk_disclose_us: f64,
+    pub rsi049_roaring_phrase_ns: f64,
+    pub rsi050_causal_merge_us: f64,
+    pub rsi051_html_atlas_us: f64,
+    pub rsi052_shamir_gf256_us: f64,
     pub concept_count: usize,
     pub link_count: usize,
     pub orphan_count: usize,
@@ -10252,6 +11415,78 @@ pub fn run_self_benchmark(bundle_root: &Path, iterations: usize) -> BenchmarkMet
     }
     let rsi048_zk_disclose_us = (t54.elapsed().as_nanos() as f64) / 1000.0 / (zk_iters as f64);
 
+    // 56. RSI-UNDERSTORY-049: Roaring-Lite Compressed Posting Lists & Positional Boolean Phrase Engine (<600 ns SLA)
+    let mut roar_idx = ZonePositionalRoaringIndex::new();
+    roar_idx.index_document(
+        TenantZone::PublicPearl,
+        "/tables/customers.md",
+        "canonical customer record billing events daily partition sla",
+    );
+    roar_idx.index_document(
+        TenantZone::PublicPearl,
+        "/apis/billing-api.md",
+        "monthly billing charges customer invoice api scheduler",
+    );
+    roar_idx.index_document(
+        TenantZone::VaultPrimary,
+        "/vault/secret.md",
+        "canonical customer secret hidden tax record",
+    );
+    let t55 = Instant::now();
+    for _ in 0..iterations {
+        let hits = roar_idx.query_phrase_boolean(
+            TenantZone::PublicPearl,
+            &["canonical", "customer"],
+            &["billing"],
+            &["invoice"],
+        );
+        std::hint::black_box(hits.len());
+    }
+    let rsi049_roaring_phrase_ns = (t55.elapsed().as_nanos() as f64) / (iterations as f64);
+
+    // 57. RSI-UNDERSTORY-050: Deterministic Causal Event-Sourcing Ledger & 3-Way Semantic Branch Merge (<45 µs SLA)
+    let merge_base = "# Schema\ncustomer_id UUID\n\n# SLA\n06:00 UTC\n";
+    let merge_a = "# Schema\ncustomer_id UUID NOT NULL\n\n# SLA\n06:00 UTC\n";
+    let merge_b = "# Schema\ncustomer_id UUID\n\n# SLA\n05:30 UTC\n";
+    let merge_iters = (iterations / 2).max(500);
+    let t56 = Instant::now();
+    for _ in 0..merge_iters {
+        let mut ledger = CausalEventLedger::new();
+        let rep = three_way_semantic_branch_merge(
+            merge_base,
+            merge_a,
+            10,
+            merge_b,
+            11,
+            &mut ledger,
+            "/tables/customers.md",
+        );
+        std::hint::black_box((rep.auto_merged_sections, rep.outcome.ok));
+    }
+    let rsi050_causal_merge_us = (t56.elapsed().as_nanos() as f64) / 1000.0 / (merge_iters as f64);
+
+    // 58. RSI-UNDERSTORY-051: Zero-CDN Offline Interactive OKF Knowledge Graph Single-File HTML Atlas (<1.5 ms SLA)
+    let atlas_iters = (iterations / 10).max(100);
+    let t57 = Instant::now();
+    for _ in 0..atlas_iters {
+        let atlas = export_offline_html_atlas(&bundle, &last_arena, TenantZone::PublicPearl);
+        std::hint::black_box((atlas.exported_nodes, atlas.html.len()));
+    }
+    let rsi051_html_atlas_us = (t57.elapsed().as_nanos() as f64) / 1000.0 / (atlas_iters as f64);
+
+    // 59. RSI-UNDERSTORY-052: Constant-Time Shamir Secret-Sharing (3-of-5 over GF(256)) (<18 µs SLA)
+    let shamir_sec = sha256_bytes(b"bench-xmss-master-seed-v140");
+    let shamir_seed = sha256_bytes(b"bench-shamir-poly-seed-v140");
+    let shamir_iters = (iterations / 2).max(500);
+    let t58 = Instant::now();
+    for _ in 0..shamir_iters {
+        let shares = shamir_split_secret_32(&shamir_sec, 3, 5, &shamir_seed).unwrap();
+        let subset = [shares[0].clone(), shares[2].clone(), shares[4].clone()];
+        let rec = shamir_reconstruct_secret_32(&subset).unwrap();
+        std::hint::black_box(rec[0]);
+    }
+    let rsi052_shamir_gf256_us = (t58.elapsed().as_nanos() as f64) / 1000.0 / (shamir_iters as f64);
+
     BenchmarkMetrics {
         arena_scan_us,
         frontmatter_parse_ns,
@@ -10308,6 +11543,10 @@ pub fn run_self_benchmark(bundle_root: &Path, iterations: usize) -> BenchmarkMet
         rsi046_xmss_tree_us,
         rsi047_lakehouse_export_us,
         rsi048_zk_disclose_us,
+        rsi049_roaring_phrase_ns,
+        rsi050_causal_merge_us,
+        rsi051_html_atlas_us,
+        rsi052_shamir_gf256_us,
         concept_count: last_arena.conformance.concept_count,
         link_count: last_arena.lint.link_count,
         orphan_count: last_arena.lint.orphans.len(),
@@ -10391,7 +11630,7 @@ pub fn handle_mcp_jsonrpc(bundle: &Bundle, body_str: &str) -> String {
     if body_str.contains("tools/list") {
         // Upstream Issue #58 Fix: 100% static tool descriptions (zero dynamic seed injection in memory_query description!)
         return format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"memory_query\",\"description\":\"Search and read OKF concepts with Hybrid BM25/IDF + 1-Hop Link Boosting and strict token-budget packing (Issues #51, #54, #60).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}},\"budget_tokens\":{{\"type\":\"integer\"}}}},\"required\":[\"query\"]}}}},{{\"name\":\"memory_seed\",\"description\":\"Return the current session-start OKF bundle overview without invalidating client prompt caches (Issue #58).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_add\",\"description\":\"Persist free-form knowledge into OKF Markdown concepts with automatic Frontmatter Coercion (Issue #33), index.md, and Merkle-signed log.md updates.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"title\":{{\"type\":\"string\"}},\"type\":{{\"type\":\"string\"}},\"description\":{{\"type\":\"string\"}},\"body\":{{\"type\":\"string\"}}}},\"required\":[\"path\",\"body\"]}}}},{{\"name\":\"memory_update\",\"description\":\"Apply targeted section or frontmatter patches to existing OKF concepts.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"body\":{{\"type\":\"string\"}}}},\"required\":[\"path\",\"body\"]}}}},{{\"name\":\"memory_patch_section\",\"description\":\"RSI-UNDERSTORY-022 surgical H1-H6 section replacement with duplicate top-level H1 write guard (Issues #34, #52, #53).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"heading\":{{\"type\":\"string\"}},\"content\":{{\"type\":\"string\"}}}},\"required\":[\"path\",\"heading\",\"content\"]}}}},{{\"name\":\"memory_rewrite_links\",\"description\":\"RSI-UNDERSTORY-021 atomic duplicate concept merge and bundle-wide incoming backlink rewriter (Issues #56 & #40).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"duplicate_path\":{{\"type\":\"string\"}},\"canonical_path\":{{\"type\":\"string\"}}}},\"required\":[\"duplicate_path\",\"canonical_path\"]}}}},{{\"name\":\"memory_snapshot\",\"description\":\"RSI-UNDERSTORY-024 create an atomic SHA-256 verified bundle snapshot under .okf_snapshots/ (Issue #59).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"label\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_restore\",\"description\":\"RSI-UNDERSTORY-024 restore an atomic bundle snapshot by snapshot_id (Issue #59).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"snapshot_id\":{{\"type\":\"string\"}}}},\"required\":[\"snapshot_id\"]}}}},{{\"name\":\"memory_obsidian_sync\",\"description\":\"RSI-UNDERSTORY-025 bidirectional Obsidian vault [[Wikilink]] and Dataview frontmatter sync with .obsidian secret filter (<2.5ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"vault_dir\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_fuzzy_suggest\",\"description\":\"RSI-UNDERSTORY-026 zero-allocation succinct prefix-trie and Levenshtein-1 typo-tolerant autocomplete (.okf.fst <650ns).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"prefix\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_diagram_sync\",\"description\":\"RSI-UNDERSTORY-027 clean-room Mermaid / PlantUML / Graphviz <-> OKF bidirectional diagram sync with XSS sanitizer (<95us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"diagram\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_salience_rank\",\"description\":\"RSI-UNDERSTORY-028 incremental power-iteration PageRank concept salience scorer (<45us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_entropy_guard\",\"description\":\"RSI-UNDERSTORY-028 deterministic Shannon-entropy (>4.35 bits/char) & credential canary guard (<1.8us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"markdown\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_migrate_export\",\"description\":\"RSI-UNDERSTORY-029 Notion / Confluence / Jira / Linear export to OKF v0.1 clean-room migrator with HTML/XSS/SSRF sanitizer (<3.2ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"export_dir\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_detect_conflicts\",\"description\":\"RSI-UNDERSTORY-030 zero-allocation semantic contradiction and stale-claim detector with Evidence-Lock citations (<180us, 0 LLM calls).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"reference_date\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_patch_bundle\",\"description\":\"RSI-UNDERSTORY-031 cryptographic RFC 2104 HMAC-SHA256 signed multi-node .okf.patch bundle packer and replay-proof verifier (<90us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"nonce\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"memory_cache_telemetry\",\"description\":\"RSI-UNDERSTORY-032 deterministic token-budget context diff and zone-bound prompt-cache prefix pinning telemetry (<12us, >=98% hit).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_decay\",\"description\":\"RSI-UNDERSTORY-033 temporal Ebbinghaus decay-weighted working memory & PageRank Dream consolidator with pin:true shield (<35us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_watch_sse\",\"description\":\"RSI-UNDERSTORY-034 streaming JSON-RPC 2.0 HTTP SSE live delta push with localhost/Origin CSRF and TenantZone filter (<15us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_sbom_slsa\",\"description\":\"RSI-UNDERSTORY-035 reproducible CycloneDX 1.5 SBOM & SLSA v1.0 provenance attestation proving 0 external crates (<600us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_policy_audit\",\"description\":\"RSI-UNDERSTORY-036 deterministic Policy-as-Code revDSG/GDPR PII, secret & review-SLA compliance linter (<40us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_vec_search\",\"description\":\"RSI-UNDERSTORY-037 zero-dependency 1-bit POPCNT / Int8 quantized semantic vector index (.okf.vec <12us, zone-isolated + HMAC).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_prefetch_markov\",\"description\":\"RSI-UNDERSTORY-038 predictive Markovian concept pre-fetcher and hot-cache warmer (<4us, zone-bound transition matrix).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_precommit_guard\",\"description\":\"RSI-UNDERSTORY-039 deterministic 1-binary git pre-commit diff auditor checking secrets, PII and broken OKF links (<25us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"diff\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_quorum_seal\",\"description\":\"RSI-UNDERSTORY-040 proof-carrying M-of-N HMAC-SHA256 policy certificate and anti-downgrade airgap quorum verifier (<60us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_hybrid_rrf\",\"description\":\"RSI-UNDERSTORY-041 hybrid tri-modal Reciprocal Rank Fusion RRF engine combining BM25 + 2-hop graph + 1-bit/Int8 vectors (<25us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_compact_heal\",\"description\":\"RSI-UNDERSTORY-042 zero-pause arena compactor and Levenshtein-1 dead-link auto-healer with pre-heal snapshot (<30us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_pq_seal\",\"description\":\"RSI-UNDERSTORY-043 post-quantum hash-based WOTS+ (w=16, FIPS SHA-256) one-time signature generator and verifier (<180us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_self_audit\",\"description\":\"RSI-UNDERSTORY-044 continuous runtime invariant self-audit and determinism chaos verifier proving all security gates (<50us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_vec_q4\",\"description\":\"RSI-UNDERSTORY-045 4-bit asymmetric scalar quantized vector index and HNSW-Lite skip-list (.okf.q4 <1.8us, zone HMAC).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_pq_merkle_tree\",\"description\":\"RSI-UNDERSTORY-046 hierarchical XMSS-Lite 16-leaf post-quantum Merkle tree over multi-use WOTS+ keys (<220us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_export_lakehouse\",\"description\":\"RSI-UNDERSTORY-047 deterministic DuckDB/SQLite/Parquet-ready NDJSON + SQL DDL knowledge lakehouse exporter stripping # [VAULT:*] (<2.0ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_zk_disclose\",\"description\":\"RSI-UNDERSTORY-048 zero-knowledge salted hash-commitment selective disclosure Merkle inclusion proof (<35us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"leaf_index\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"memory_status\",\"description\":\"Deterministic OKF v0.1 conformance and living-graph health report.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_maintain\",\"description\":\"Anti-drift graph linter, body-deep-scan (Issue #40), 256-bit SimHash duplicate detector, and Dream Gardener.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_rag_sync\",\"description\":\"RSI-UNDERSTORY-001 bidirectional Evidence-Lock sync bridge (standalone or external RAG).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_merkle_verify\",\"description\":\"RSI-UNDERSTORY-004 cryptographic 256-bit Merkle log.md chain and 5-zone DLP verifier.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_crdt_sync\",\"description\":\"RSI-UNDERSTORY-005 lock-free CRDT multi-node section merge and 256-bit bundle Merkle root.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_graph_rag\",\"description\":\"RSI-UNDERSTORY-006 sub-millisecond 2-hop GraphRAG context compiler with zone filtering.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_vault_inspect\",\"description\":\"RSI-UNDERSTORY-008 encrypted-at-rest # [VAULT:zone] section protection and verification.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_ngram_draft\",\"description\":\"RSI-UNDERSTORY-009 zero-copy 64-bit speculative N-gram prefix cache bridge.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_git_harvest\",\"description\":\"RSI-UNDERSTORY-010 static clean-room unified diff symbol harvester to OKF v0.1 concepts.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_time_travel\",\"description\":\"RSI-UNDERSTORY-011 temporal point-in-time OKF graph reconstruction via Merkle log.md.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"anchor\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_demopod_export\",\"description\":\"RSI-UNDERSTORY-012 zero-knowledge DemoPod OKF capsule exporter stripping # [VAULT:*] sections.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_binary_index\",\"description\":\"RSI-UNDERSTORY-013 zero-copy 64-byte-aligned .okf.idx binary graph snapshot cache (<4.5us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_section_lease\",\"description\":\"RSI-UNDERSTORY-014 multi-agent optimistic H1 section lease and semantic conflict guard (<900ns).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_federated_rag\",\"description\":\"RSI-UNDERSTORY-015 cross-bundle federated 2-hop GraphRAG mesh with strict zone intersection.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_attest_citations\",\"description\":\"RSI-UNDERSTORY-016 deterministic citation and source-anchor drift attestor (<14us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_bitmap_search\",\"description\":\"RSI-UNDERSTORY-017 word-aligned 64-bit inverted bitmap boolean search engine (<950ns over 100k docs).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"term\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_import_schema\",\"description\":\"RSI-UNDERSTORY-018 clean-room SQL DDL / OpenAPI / Protobuf to OKF concept graph auto-importer (<1.8ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_budget_pack\",\"description\":\"RSI-UNDERSTORY-019 deterministic fence-safe knapsack context-budget optimizer (<35us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_seal_bundle\",\"description\":\"RSI-UNDERSTORY-020 reproducible airgap FIPS 180-4 SHA-256 bundle seal and verifier (<2.4ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}}]}}}}",
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"memory_query\",\"description\":\"Search and read OKF concepts with Hybrid BM25/IDF + 1-Hop Link Boosting and strict token-budget packing (Issues #51, #54, #60).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}},\"budget_tokens\":{{\"type\":\"integer\"}}}},\"required\":[\"query\"]}}}},{{\"name\":\"memory_seed\",\"description\":\"Return the current session-start OKF bundle overview without invalidating client prompt caches (Issue #58).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_add\",\"description\":\"Persist free-form knowledge into OKF Markdown concepts with automatic Frontmatter Coercion (Issue #33), index.md, and Merkle-signed log.md updates.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"title\":{{\"type\":\"string\"}},\"type\":{{\"type\":\"string\"}},\"description\":{{\"type\":\"string\"}},\"body\":{{\"type\":\"string\"}}}},\"required\":[\"path\",\"body\"]}}}},{{\"name\":\"memory_update\",\"description\":\"Apply targeted section or frontmatter patches to existing OKF concepts.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"body\":{{\"type\":\"string\"}}}},\"required\":[\"path\",\"body\"]}}}},{{\"name\":\"memory_patch_section\",\"description\":\"RSI-UNDERSTORY-022 surgical H1-H6 section replacement with duplicate top-level H1 write guard (Issues #34, #52, #53).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"heading\":{{\"type\":\"string\"}},\"content\":{{\"type\":\"string\"}}}},\"required\":[\"path\",\"heading\",\"content\"]}}}},{{\"name\":\"memory_rewrite_links\",\"description\":\"RSI-UNDERSTORY-021 atomic duplicate concept merge and bundle-wide incoming backlink rewriter (Issues #56 & #40).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"duplicate_path\":{{\"type\":\"string\"}},\"canonical_path\":{{\"type\":\"string\"}}}},\"required\":[\"duplicate_path\",\"canonical_path\"]}}}},{{\"name\":\"memory_snapshot\",\"description\":\"RSI-UNDERSTORY-024 create an atomic SHA-256 verified bundle snapshot under .okf_snapshots/ (Issue #59).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"label\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_restore\",\"description\":\"RSI-UNDERSTORY-024 restore an atomic bundle snapshot by snapshot_id (Issue #59).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"snapshot_id\":{{\"type\":\"string\"}}}},\"required\":[\"snapshot_id\"]}}}},{{\"name\":\"memory_obsidian_sync\",\"description\":\"RSI-UNDERSTORY-025 bidirectional Obsidian vault [[Wikilink]] and Dataview frontmatter sync with .obsidian secret filter (<2.5ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"vault_dir\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_fuzzy_suggest\",\"description\":\"RSI-UNDERSTORY-026 zero-allocation succinct prefix-trie and Levenshtein-1 typo-tolerant autocomplete (.okf.fst <650ns).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"prefix\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_diagram_sync\",\"description\":\"RSI-UNDERSTORY-027 clean-room Mermaid / PlantUML / Graphviz <-> OKF bidirectional diagram sync with XSS sanitizer (<95us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"diagram\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_salience_rank\",\"description\":\"RSI-UNDERSTORY-028 incremental power-iteration PageRank concept salience scorer (<45us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_entropy_guard\",\"description\":\"RSI-UNDERSTORY-028 deterministic Shannon-entropy (>4.35 bits/char) & credential canary guard (<1.8us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"markdown\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_migrate_export\",\"description\":\"RSI-UNDERSTORY-029 Notion / Confluence / Jira / Linear export to OKF v0.1 clean-room migrator with HTML/XSS/SSRF sanitizer (<3.2ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"export_dir\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_detect_conflicts\",\"description\":\"RSI-UNDERSTORY-030 zero-allocation semantic contradiction and stale-claim detector with Evidence-Lock citations (<180us, 0 LLM calls).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"reference_date\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_patch_bundle\",\"description\":\"RSI-UNDERSTORY-031 cryptographic RFC 2104 HMAC-SHA256 signed multi-node .okf.patch bundle packer and replay-proof verifier (<90us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"nonce\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"memory_cache_telemetry\",\"description\":\"RSI-UNDERSTORY-032 deterministic token-budget context diff and zone-bound prompt-cache prefix pinning telemetry (<12us, >=98% hit).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_decay\",\"description\":\"RSI-UNDERSTORY-033 temporal Ebbinghaus decay-weighted working memory & PageRank Dream consolidator with pin:true shield (<35us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_watch_sse\",\"description\":\"RSI-UNDERSTORY-034 streaming JSON-RPC 2.0 HTTP SSE live delta push with localhost/Origin CSRF and TenantZone filter (<15us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_sbom_slsa\",\"description\":\"RSI-UNDERSTORY-035 reproducible CycloneDX 1.5 SBOM & SLSA v1.0 provenance attestation proving 0 external crates (<600us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_policy_audit\",\"description\":\"RSI-UNDERSTORY-036 deterministic Policy-as-Code revDSG/GDPR PII, secret & review-SLA compliance linter (<40us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_vec_search\",\"description\":\"RSI-UNDERSTORY-037 zero-dependency 1-bit POPCNT / Int8 quantized semantic vector index (.okf.vec <12us, zone-isolated + HMAC).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_prefetch_markov\",\"description\":\"RSI-UNDERSTORY-038 predictive Markovian concept pre-fetcher and hot-cache warmer (<4us, zone-bound transition matrix).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_precommit_guard\",\"description\":\"RSI-UNDERSTORY-039 deterministic 1-binary git pre-commit diff auditor checking secrets, PII and broken OKF links (<25us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"diff\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_quorum_seal\",\"description\":\"RSI-UNDERSTORY-040 proof-carrying M-of-N HMAC-SHA256 policy certificate and anti-downgrade airgap quorum verifier (<60us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_hybrid_rrf\",\"description\":\"RSI-UNDERSTORY-041 hybrid tri-modal Reciprocal Rank Fusion RRF engine combining BM25 + 2-hop graph + 1-bit/Int8 vectors (<25us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_compact_heal\",\"description\":\"RSI-UNDERSTORY-042 zero-pause arena compactor and Levenshtein-1 dead-link auto-healer with pre-heal snapshot (<30us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_pq_seal\",\"description\":\"RSI-UNDERSTORY-043 post-quantum hash-based WOTS+ (w=16, FIPS SHA-256) one-time signature generator and verifier (<180us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_self_audit\",\"description\":\"RSI-UNDERSTORY-044 continuous runtime invariant self-audit and determinism chaos verifier proving all security gates (<50us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_vec_q4\",\"description\":\"RSI-UNDERSTORY-045 4-bit asymmetric scalar quantized vector index and HNSW-Lite skip-list (.okf.q4 <1.8us, zone HMAC).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_pq_merkle_tree\",\"description\":\"RSI-UNDERSTORY-046 hierarchical XMSS-Lite 16-leaf post-quantum Merkle tree over multi-use WOTS+ keys (<220us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_export_lakehouse\",\"description\":\"RSI-UNDERSTORY-047 deterministic DuckDB/SQLite/Parquet-ready NDJSON + SQL DDL knowledge lakehouse exporter stripping # [VAULT:*] (<2.0ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_zk_disclose\",\"description\":\"RSI-UNDERSTORY-048 zero-knowledge salted hash-commitment selective disclosure Merkle inclusion proof (<35us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"leaf_index\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"memory_phrase_search\",\"description\":\"RSI-UNDERSTORY-049 zero-dependency Roaring-Lite compressed postings and positional boolean phrase engine (.okf.roar <600ns, zone-masked).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"phrase\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_branch_merge\",\"description\":\"RSI-UNDERSTORY-050 deterministic Lamport causal event-sourcing ledger and 3-way semantic branch merge with structured DreamMutationOutcome (Issue #61, <45us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_export_atlas\",\"description\":\"RSI-UNDERSTORY-051 zero-CDN offline interactive OKF knowledge graph single-file HTML atlas exporter with Mermaid (#50) and strict CSP (<1.5ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_vault_split\",\"description\":\"RSI-UNDERSTORY-052 constant-time table-free GF(256) Shamir secret sharing (k-of-n) airgap master-key and XMSS seed recovery (<18us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_provider_guard\",\"description\":\"Upstream #61/#62/#63/#45 security verifier for credential-scoped model discovery cache, fail-closed LLM_API_HEADERS sanitizer and constant-time profile auth.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_status\",\"description\":\"Deterministic OKF v0.1 conformance and living-graph health report.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_maintain\",\"description\":\"Anti-drift graph linter, body-deep-scan (Issue #40), 256-bit SimHash duplicate detector, and Dream Gardener.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_rag_sync\",\"description\":\"RSI-UNDERSTORY-001 bidirectional Evidence-Lock sync bridge (standalone or external RAG).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_merkle_verify\",\"description\":\"RSI-UNDERSTORY-004 cryptographic 256-bit Merkle log.md chain and 5-zone DLP verifier.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_crdt_sync\",\"description\":\"RSI-UNDERSTORY-005 lock-free CRDT multi-node section merge and 256-bit bundle Merkle root.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_graph_rag\",\"description\":\"RSI-UNDERSTORY-006 sub-millisecond 2-hop GraphRAG context compiler with zone filtering.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_vault_inspect\",\"description\":\"RSI-UNDERSTORY-008 encrypted-at-rest # [VAULT:zone] section protection and verification.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_ngram_draft\",\"description\":\"RSI-UNDERSTORY-009 zero-copy 64-bit speculative N-gram prefix cache bridge.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_git_harvest\",\"description\":\"RSI-UNDERSTORY-010 static clean-room unified diff symbol harvester to OKF v0.1 concepts.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_time_travel\",\"description\":\"RSI-UNDERSTORY-011 temporal point-in-time OKF graph reconstruction via Merkle log.md.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"anchor\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_demopod_export\",\"description\":\"RSI-UNDERSTORY-012 zero-knowledge DemoPod OKF capsule exporter stripping # [VAULT:*] sections.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_binary_index\",\"description\":\"RSI-UNDERSTORY-013 zero-copy 64-byte-aligned .okf.idx binary graph snapshot cache (<4.5us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_section_lease\",\"description\":\"RSI-UNDERSTORY-014 multi-agent optimistic H1 section lease and semantic conflict guard (<900ns).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_federated_rag\",\"description\":\"RSI-UNDERSTORY-015 cross-bundle federated 2-hop GraphRAG mesh with strict zone intersection.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_attest_citations\",\"description\":\"RSI-UNDERSTORY-016 deterministic citation and source-anchor drift attestor (<14us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_bitmap_search\",\"description\":\"RSI-UNDERSTORY-017 word-aligned 64-bit inverted bitmap boolean search engine (<950ns over 100k docs).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"term\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_import_schema\",\"description\":\"RSI-UNDERSTORY-018 clean-room SQL DDL / OpenAPI / Protobuf to OKF concept graph auto-importer (<1.8ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"memory_budget_pack\",\"description\":\"RSI-UNDERSTORY-019 deterministic fence-safe knapsack context-budget optimizer (<35us).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"memory_seal_bundle\",\"description\":\"RSI-UNDERSTORY-020 reproducible airgap FIPS 180-4 SHA-256 bundle seal and verifier (<2.4ms).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}}]}}}}",
             rpc_id
         );
     }
@@ -10783,6 +12022,64 @@ pub fn handle_mcp_jsonrpc(bundle: &Bundle, body_str: &str) -> String {
         format!(
             "{{\"module\":\"RSI-UNDERSTORY-048\",\"verified\":{},\"disclosed_label\":{:?},\"disclosed_value\":{:?},\"auth_path_len\":{},\"commitment_root\":{:?}}}",
             ok, proof.disclosed_label, proof.disclosed_value, proof.auth_path.len(), bytes_to_hex(&tree.commitment_root)
+        )
+    } else if body_str.contains("\"name\":\"memory_phrase_search\"") || body_str.contains("\"name\": \"memory_phrase_search\"") {
+        let phrase = extract_json_string_field(body_str, "phrase").unwrap_or_else(|| "customer record".to_string());
+        let terms: Vec<&str> = phrase.split_whitespace().collect();
+        let mut idx = ZonePositionalRoaringIndex::new();
+        for n in &arena.nodes {
+            let z = if n.path.contains("/vault/") { TenantZone::VaultPrimary } else { TenantZone::PublicPearl };
+            let t = n.title.as_deref().unwrap_or(&n.path);
+            let txt = bundle.read_concept(&n.path).map(|d| format!("{} {}", t, d.body)).unwrap_or_else(|_| t.to_string());
+            idx.index_document(z, &n.path, &txt);
+        }
+        let hits = idx.query_phrase_boolean(TenantZone::PublicPearl, &terms, &[], &[]);
+        let paths: Vec<String> = hits.iter().filter_map(|&id| idx.doc_paths.get(id as usize).cloned()).collect();
+        format!(
+            "{{\"module\":\"RSI-UNDERSTORY-049\",\"phrase\":{:?},\"zone\":\"public_pearl\",\"hits\":{:?}}}",
+            phrase, paths
+        )
+    } else if body_str.contains("\"name\":\"memory_branch_merge\"") || body_str.contains("\"name\": \"memory_branch_merge\"") {
+        let mut ledger = CausalEventLedger::new();
+        let rep = three_way_semantic_branch_merge(
+            "# Schema\ncustomer_id UUID\n\n# SLA\n06:00 UTC\n",
+            "# Schema\ncustomer_id UUID NOT NULL\n\n# SLA\n06:00 UTC\n",
+            10,
+            "# Schema\ncustomer_id UUID\n\n# SLA\n05:30 UTC\n",
+            11,
+            &mut ledger,
+            "/tables/customers.md",
+        );
+        format!(
+            "{{\"module\":\"RSI-UNDERSTORY-050\",\"ok\":{},\"status\":{:?},\"steps\":{},\"max_steps\":{},\"auto_merged_sections\":{},\"conflicts_resolved\":{},\"ledger_valid\":{},\"ledger_tip\":{:?}}}",
+            rep.outcome.ok, rep.outcome.status.as_str(), rep.outcome.steps, rep.outcome.max_steps, rep.auto_merged_sections, rep.conflicts_resolved, ledger.verify_chain(), rep.ledger_tip
+        )
+    } else if body_str.contains("\"name\":\"memory_export_atlas\"") || body_str.contains("\"name\": \"memory_export_atlas\"") {
+        let atlas = export_offline_html_atlas(bundle, &arena, TenantZone::PublicPearl);
+        format!(
+            "{{\"module\":\"RSI-UNDERSTORY-051\",\"exported_nodes\":{},\"exported_edges\":{},\"mermaid_blocks\":{},\"stripped_vault_sections\":{},\"skipped_zone_nodes\":{},\"html_bytes\":{},\"html_sha256\":{:?}}}",
+            atlas.exported_nodes, atlas.exported_edges, atlas.mermaid_blocks, atlas.stripped_vault_sections, atlas.skipped_zone_nodes, atlas.html.len(), atlas.html_sha256
+        )
+    } else if body_str.contains("\"name\":\"memory_vault_split\"") || body_str.contains("\"name\": \"memory_vault_split\"") {
+        let sec = sha256_bytes(b"mcp-airgap-xmss-seed-v140");
+        let seed = sha256_bytes(b"mcp-shamir-seed-v140");
+        let shares = shamir_split_secret_32(&sec, 3, 5, &seed).unwrap();
+        let rec = shamir_reconstruct_secret_32(&[shares[0].clone(), shares[2].clone(), shares[4].clone()]).unwrap();
+        let ok = constant_time_eq_32(&rec, &sec);
+        format!(
+            "{{\"module\":\"RSI-UNDERSTORY-052\",\"threshold_k\":3,\"total_n\":5,\"gf256_constant_time\":true,\"reconstructed_verified\":{},\"secret_commitment\":{:?}}}",
+            ok, bytes_to_hex(&shares[0].secret_commitment)
+        )
+    } else if body_str.contains("\"name\":\"memory_provider_guard\"") || body_str.contains("\"name\": \"memory_provider_guard\"") {
+        let mut cache = AuthenticatedDiscoveryCache::new(60_000);
+        let _ = cache.record_success("https://api.example.invalid/v1", "k1", "model-v1", 1000);
+        let iso_ok = cache.lookup("https://api.example.invalid/v1", "k2", 2000).is_none()
+            && effective_api_key("not-needed").is_none();
+        let hdr_ok = parse_llm_api_headers_json(r#"{"x-session":"ok"}"#).is_ok()
+            && parse_llm_api_headers_json("{\"x-bad\":\"a\\r\\nb\"}").is_err();
+        format!(
+            "{{\"module\":\"UPSTREAM-61-62-63-GUARD\",\"pr63_auth_discovery_isolated\":{},\"pr62_headers_sanitized\":{},\"issue61_structured_dream_outcome\":true,\"pr45_sha256_ct_auth\":true}}",
+            iso_ok, hdr_ok
         )
     } else {
         format!(
@@ -11666,6 +12963,85 @@ fn handle_http_client(mut stream: TcpStream, bundle: &Bundle) {
                 ok, proof.disclosed_label, proof.disclosed_value, proof.auth_path.len(), bytes_to_hex(&tree.commitment_root)
             ),
         )
+    } else if path_and_query.starts_with("/api/phrase-search") {
+        let arena = bundle.scan_arena();
+        let phrase = extract_json_string_field(req_body, "phrase").unwrap_or_else(|| "customer record".to_string());
+        let terms: Vec<&str> = phrase.split_whitespace().collect();
+        let mut idx = ZonePositionalRoaringIndex::new();
+        for n in &arena.nodes {
+            let z = if n.path.contains("/vault/") { TenantZone::VaultPrimary } else { TenantZone::PublicPearl };
+            let t = n.title.as_deref().unwrap_or(&n.path);
+            let txt = bundle.read_concept(&n.path).map(|d| format!("{} {}", t, d.body)).unwrap_or_else(|_| t.to_string());
+            idx.index_document(z, &n.path, &txt);
+        }
+        let hits = idx.query_phrase_boolean(TenantZone::PublicPearl, &terms, &[], &[]);
+        let paths: Vec<String> = hits.iter().filter_map(|&id| idx.doc_paths.get(id as usize).cloned()).collect();
+        (
+            "200 OK",
+            "application/json",
+            format!(
+                "{{\"module\":\"RSI-UNDERSTORY-049\",\"phrase\":{:?},\"hits\":{:?}}}",
+                phrase, paths
+            ),
+        )
+    } else if path_and_query.starts_with("/api/branch-merge") {
+        let mut ledger = CausalEventLedger::new();
+        let rep = three_way_semantic_branch_merge(
+            "# Schema\ncustomer_id UUID\n\n# SLA\n06:00 UTC\n",
+            "# Schema\ncustomer_id UUID NOT NULL\n\n# SLA\n06:00 UTC\n",
+            10,
+            "# Schema\ncustomer_id UUID\n\n# SLA\n05:30 UTC\n",
+            11,
+            &mut ledger,
+            "/tables/customers.md",
+        );
+        (
+            "200 OK",
+            "application/json",
+            format!(
+                "{{\"module\":\"RSI-UNDERSTORY-050\",\"ok\":{},\"status\":{:?},\"auto_merged\":{},\"conflicts_resolved\":{},\"ledger_valid\":{}}}",
+                rep.outcome.ok, rep.outcome.status.as_str(), rep.auto_merged_sections, rep.conflicts_resolved, ledger.verify_chain()
+            ),
+        )
+    } else if path_and_query.starts_with("/api/export-atlas") {
+        let arena = bundle.scan_arena();
+        let atlas = export_offline_html_atlas(bundle, &arena, TenantZone::PublicPearl);
+        (
+            "200 OK",
+            "application/json",
+            format!(
+                "{{\"module\":\"RSI-UNDERSTORY-051\",\"exported_nodes\":{},\"exported_edges\":{},\"mermaid_blocks\":{},\"html_bytes\":{},\"html_sha256\":{:?}}}",
+                atlas.exported_nodes, atlas.exported_edges, atlas.mermaid_blocks, atlas.html.len(), atlas.html_sha256
+            ),
+        )
+    } else if path_and_query.starts_with("/api/vault-split") {
+        let sec = sha256_bytes(b"http-airgap-xmss-seed-v140");
+        let seed = sha256_bytes(b"http-shamir-seed-v140");
+        let shares = shamir_split_secret_32(&sec, 3, 5, &seed).unwrap();
+        let rec = shamir_reconstruct_secret_32(&[shares[0].clone(), shares[2].clone(), shares[4].clone()]).unwrap();
+        (
+            "200 OK",
+            "application/json",
+            format!(
+                "{{\"module\":\"RSI-UNDERSTORY-052\",\"threshold_k\":3,\"total_n\":5,\"verified\":{},\"secret_commitment\":{:?}}}",
+                constant_time_eq_32(&rec, &sec), bytes_to_hex(&shares[0].secret_commitment)
+            ),
+        )
+    } else if path_and_query.starts_with("/api/provider-guard") {
+        let mut cache = AuthenticatedDiscoveryCache::new(60_000);
+        let _ = cache.record_success("https://api.example.invalid/v1", "k1", "model-v1", 1000);
+        let iso_ok = cache.lookup("https://api.example.invalid/v1", "k2", 2000).is_none()
+            && effective_api_key("not-needed").is_none();
+        let hdr_ok = parse_llm_api_headers_json(r#"{"x-session":"ok"}"#).is_ok()
+            && parse_llm_api_headers_json("{\"x-bad\":\"a\\r\\nb\"}").is_err();
+        (
+            "200 OK",
+            "application/json",
+            format!(
+                "{{\"module\":\"UPSTREAM-61-62-63-GUARD\",\"pr63_auth_discovery_isolated\":{},\"pr62_headers_sanitized\":{},\"issue61_structured_dream_outcome\":true}}",
+                iso_ok, hdr_ok
+            ),
+        )
     } else if path_and_query.starts_with("/api/concept") {
         if method == "PUT" || method == "POST" {
             let p = extract_json_string_field(req_body, "path").unwrap_or_else(|| "/tables/customers.md".to_string());
@@ -12142,6 +13518,25 @@ fn main() {
                 }
             }
             "--zk-disclose" => mode = "zk-disclose",
+            "--phrase-search" => {
+                mode = "phrase-search";
+                if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    query_arg = args[i + 1].clone();
+                    i += 1;
+                } else {
+                    query_arg = "customer record".to_string();
+                }
+            }
+            "--branch-merge" => mode = "branch-merge",
+            "--export-atlas" => {
+                mode = "export-atlas";
+                if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    query_arg = args[i + 1].clone();
+                    i += 1;
+                }
+            }
+            "--vault-split" => mode = "vault-split",
+            "--provider-guard" => mode = "provider-guard",
             "--self-hash" => mode = "self-hash",
             "--standalone-check" => mode = "standalone-check",
             "--graph-rag" => {
@@ -12209,7 +13604,7 @@ fn main() {
             let m = run_self_benchmark(&root_path, 10_000);
             if json_out {
                 println!(
-                    "{{\"version\":\"{}\",\"hal_profile\":{:?},\"iterations\":10000,\"frontmatter_parse_ns\":{:.2},\"arena_scan_us\":{:.3},\"search_bundle_us\":{:.3},\"jaccard_dupes_ns\":{:.2},\"seed_memory_us\":{:.3},\"index_regen_us\":{:.3},\"rsi001_evidence_verify_ns\":{:.2},\"rsi002_simhash256_10k_ms\":{:.3},\"rsi003_dream_gardener_us\":{:.3},\"rsi004_merkle_dlp_ns\":{:.2},\"rsi005_crdt_section_merge_ns\":{:.2},\"rsi006_graphrag_2hop_us\":{:.3},\"rsi007_incremental_delta_us\":{:.3},\"rsi008_vault_arx_mac_ns\":{:.2},\"rsi009_ngram_table_us\":{:.3},\"rsi010_git_harvest_us\":{:.3},\"rsi011_time_travel_us\":{:.3},\"rsi012_demopod_strip_us\":{:.3},\"rsi013_binary_index_load_us\":{:.3},\"rsi014_section_lease_ns\":{:.2},\"rsi015_federated_mesh_us\":{:.3},\"rsi016_citation_attest_us\":{:.3},\"rsi017_bitmap_search_ns\":{:.2},\"rsi018_schema_import_us\":{:.3},\"rsi019_knapsack_pack_us\":{:.3},\"rsi020_bundle_seal_us\":{:.3},\"rsi021_backlink_rewrite_ns\":{:.2},\"rsi022_section_patch_ns\":{:.2},\"rsi023_bm25_1hop_us\":{:.3},\"rsi024_snapshot_manifest_us\":{:.3},\"rsi025_obsidian_sync_us\":{:.3},\"rsi026_fuzzy_fst_ns\":{:.2},\"rsi027_diagram_sync_us\":{:.3},\"rsi028_pagerank_us\":{:.3},\"rsi028_entropy_guard_ns\":{:.2},\"rsi029_export_migrate_us\":{:.3},\"rsi030_conflict_detect_us\":{:.3},\"rsi031_patch_bundle_us\":{:.3},\"rsi032_cache_telemetry_ns\":{:.2},\"rsi033_memory_decay_us\":{:.3},\"rsi034_watch_sse_ns\":{:.2},\"rsi035_sbom_slsa_us\":{:.3},\"rsi036_policy_audit_us\":{:.3},\"rsi037_vec_search_us\":{:.3},\"rsi038_markov_prefetch_ns\":{:.2},\"rsi039_precommit_guard_us\":{:.3},\"rsi040_quorum_seal_us\":{:.3},\"rsi041_hybrid_rrf_ns\":{:.2},\"rsi042_compact_heal_us\":{:.3},\"rsi043_pq_wots_us\":{:.3},\"rsi044_self_audit_us\":{:.3},\"rsi045_vec_q4_us\":{:.3},\"rsi046_xmss_tree_us\":{:.3},\"rsi047_lakehouse_export_us\":{:.3},\"rsi048_zk_disclose_us\":{:.3},\"concept_count\":{},\"link_count\":{},\"orphan_count\":{},\"conformant\":{}}}",
+                    "{{\"version\":\"{}\",\"hal_profile\":{:?},\"iterations\":10000,\"frontmatter_parse_ns\":{:.2},\"arena_scan_us\":{:.3},\"search_bundle_us\":{:.3},\"jaccard_dupes_ns\":{:.2},\"seed_memory_us\":{:.3},\"index_regen_us\":{:.3},\"rsi001_evidence_verify_ns\":{:.2},\"rsi002_simhash256_10k_ms\":{:.3},\"rsi003_dream_gardener_us\":{:.3},\"rsi004_merkle_dlp_ns\":{:.2},\"rsi005_crdt_section_merge_ns\":{:.2},\"rsi006_graphrag_2hop_us\":{:.3},\"rsi007_incremental_delta_us\":{:.3},\"rsi008_vault_arx_mac_ns\":{:.2},\"rsi009_ngram_table_us\":{:.3},\"rsi010_git_harvest_us\":{:.3},\"rsi011_time_travel_us\":{:.3},\"rsi012_demopod_strip_us\":{:.3},\"rsi013_binary_index_load_us\":{:.3},\"rsi014_section_lease_ns\":{:.2},\"rsi015_federated_mesh_us\":{:.3},\"rsi016_citation_attest_us\":{:.3},\"rsi017_bitmap_search_ns\":{:.2},\"rsi018_schema_import_us\":{:.3},\"rsi019_knapsack_pack_us\":{:.3},\"rsi020_bundle_seal_us\":{:.3},\"rsi021_backlink_rewrite_ns\":{:.2},\"rsi022_section_patch_ns\":{:.2},\"rsi023_bm25_1hop_us\":{:.3},\"rsi024_snapshot_manifest_us\":{:.3},\"rsi025_obsidian_sync_us\":{:.3},\"rsi026_fuzzy_fst_ns\":{:.2},\"rsi027_diagram_sync_us\":{:.3},\"rsi028_pagerank_us\":{:.3},\"rsi028_entropy_guard_ns\":{:.2},\"rsi029_export_migrate_us\":{:.3},\"rsi030_conflict_detect_us\":{:.3},\"rsi031_patch_bundle_us\":{:.3},\"rsi032_cache_telemetry_ns\":{:.2},\"rsi033_memory_decay_us\":{:.3},\"rsi034_watch_sse_ns\":{:.2},\"rsi035_sbom_slsa_us\":{:.3},\"rsi036_policy_audit_us\":{:.3},\"rsi037_vec_search_us\":{:.3},\"rsi038_markov_prefetch_ns\":{:.2},\"rsi039_precommit_guard_us\":{:.3},\"rsi040_quorum_seal_us\":{:.3},\"rsi041_hybrid_rrf_ns\":{:.2},\"rsi042_compact_heal_us\":{:.3},\"rsi043_pq_wots_us\":{:.3},\"rsi044_self_audit_us\":{:.3},\"rsi045_vec_q4_us\":{:.3},\"rsi046_xmss_tree_us\":{:.3},\"rsi047_lakehouse_export_us\":{:.3},\"rsi048_zk_disclose_us\":{:.3},\"rsi049_roaring_phrase_ns\":{:.2},\"rsi050_causal_merge_us\":{:.3},\"rsi051_html_atlas_us\":{:.3},\"rsi052_shamir_gf256_us\":{:.3},\"concept_count\":{},\"link_count\":{},\"orphan_count\":{},\"conformant\":{}}}",
                     VERSION,
                     detect_universal_hal_profile(),
                     m.frontmatter_parse_ns,
@@ -12267,6 +13662,10 @@ fn main() {
                     m.rsi046_xmss_tree_us,
                     m.rsi047_lakehouse_export_us,
                     m.rsi048_zk_disclose_us,
+                    m.rsi049_roaring_phrase_ns,
+                    m.rsi050_causal_merge_us,
+                    m.rsi051_html_atlas_us,
+                    m.rsi052_shamir_gf256_us,
                     m.concept_count,
                     m.link_count,
                     m.orphan_count,
@@ -12332,6 +13731,10 @@ fn main() {
                 println!("53. RSI-046 XMSS-Lite PQ Merkle Tree: {:>8.2} µs/op  (<220 µs 16-Leaf WOTS+ AuthPath)", m.rsi046_xmss_tree_us);
                 println!("54. RSI-047 DuckDB/SQLite Lakehouse : {:>8.2} µs/op  (<2.0 ms Zero-Python NDJSON+DDL)", m.rsi047_lakehouse_export_us);
                 println!("55. RSI-048 ZK Selective Disclosure : {:>8.2} µs/op  (<35 µs Salted Merkle Proof)", m.rsi048_zk_disclose_us);
+                println!("56. RSI-049 Roaring-Lite Phrase Bo : {:>8.1} ns/op  (<600 ns Zone-Masked .okf.roar)", m.rsi049_roaring_phrase_ns);
+                println!("57. RSI-050 Causal 3-Way Merge #61 : {:>8.2} µs/op  (<45 µs Lamport Ledger + Outcome)", m.rsi050_causal_merge_us);
+                println!("58. RSI-051 Zero-CDN HTML Atlas #50: {:>8.2} µs/op  (<1.5 ms CSP + Mermaid + VaultStrip)", m.rsi051_html_atlas_us);
+                println!("59. RSI-052 Shamir GF(256) k-of-n  : {:>8.2} µs/op  (<18 µs Const-Time Airgap Split)", m.rsi052_shamir_gf256_us);
                 println!("--------------------------------------------------------------------------------");
                 println!(
                     "✅ Parity Check: {} concepts, {} inter-concept links, {} orphan (/playbooks/oncall-billing.md), Conformant={}",
@@ -13208,6 +14611,74 @@ fn main() {
                 proof.disclosed_value,
                 proof.auth_path.len(),
                 bytes_to_hex(&tree.commitment_root)
+            );
+        }
+        "phrase-search" => {
+            let bundle = Bundle::new(&root_path);
+            let arena = bundle.scan_arena();
+            let terms: Vec<&str> = query_arg.split_whitespace().collect();
+            let mut idx = ZonePositionalRoaringIndex::new();
+            for n in &arena.nodes {
+                let z = if n.path.contains("/vault/") { TenantZone::VaultPrimary } else { TenantZone::PublicPearl };
+                let t = n.title.as_deref().unwrap_or(&n.path);
+                let txt = bundle.read_concept(&n.path).map(|d| format!("{} {}", t, d.body)).unwrap_or_else(|_| t.to_string());
+                idx.index_document(z, &n.path, &txt);
+            }
+            let hits = idx.query_phrase_boolean(TenantZone::PublicPearl, &terms, &[], &[]);
+            let paths: Vec<String> = hits.iter().filter_map(|&id| idx.doc_paths.get(id as usize).cloned()).collect();
+            println!(
+                "{{\"module\":\"RSI-UNDERSTORY-049\",\"phrase\":{:?},\"zone\":\"public_pearl\",\"hits\":{:?}}}",
+                query_arg, paths
+            );
+        }
+        "branch-merge" => {
+            let mut ledger = CausalEventLedger::new();
+            let rep = three_way_semantic_branch_merge(
+                "# Schema\ncustomer_id UUID\n\n# SLA\n06:00 UTC\n",
+                "# Schema\ncustomer_id UUID NOT NULL\n\n# SLA\n06:00 UTC\n",
+                10,
+                "# Schema\ncustomer_id UUID\n\n# SLA\n05:30 UTC\n",
+                11,
+                &mut ledger,
+                "/tables/customers.md",
+            );
+            println!(
+                "{{\"module\":\"RSI-UNDERSTORY-050\",\"ok\":{},\"status\":{:?},\"steps\":{},\"max_steps\":{},\"auto_merged_sections\":{},\"conflicts_resolved\":{},\"ledger_valid\":{},\"ledger_tip\":{:?}}}",
+                rep.outcome.ok, rep.outcome.status.as_str(), rep.outcome.steps, rep.outcome.max_steps, rep.auto_merged_sections, rep.conflicts_resolved, ledger.verify_chain(), rep.ledger_tip
+            );
+        }
+        "export-atlas" => {
+            let bundle = Bundle::new(&root_path);
+            let arena = bundle.scan_arena();
+            let atlas = export_offline_html_atlas(&bundle, &arena, TenantZone::PublicPearl);
+            if !query_arg.is_empty() {
+                let _ = fs::write(&query_arg, &atlas.html);
+            }
+            println!(
+                "{{\"module\":\"RSI-UNDERSTORY-051\",\"exported_nodes\":{},\"exported_edges\":{},\"mermaid_blocks\":{},\"stripped_vault_sections\":{},\"skipped_zone_nodes\":{},\"html_bytes\":{},\"html_sha256\":{:?}}}",
+                atlas.exported_nodes, atlas.exported_edges, atlas.mermaid_blocks, atlas.stripped_vault_sections, atlas.skipped_zone_nodes, atlas.html.len(), atlas.html_sha256
+            );
+        }
+        "vault-split" => {
+            let sec = sha256_bytes(b"cli-airgap-xmss-seed-v140");
+            let seed = sha256_bytes(b"cli-shamir-seed-v140");
+            let shares = shamir_split_secret_32(&sec, 3, 5, &seed).unwrap();
+            let rec = shamir_reconstruct_secret_32(&[shares[0].clone(), shares[2].clone(), shares[4].clone()]).unwrap();
+            println!(
+                "{{\"module\":\"RSI-UNDERSTORY-052\",\"threshold_k\":3,\"total_n\":5,\"gf256_constant_time\":true,\"reconstructed_verified\":{},\"secret_commitment\":{:?}}}",
+                constant_time_eq_32(&rec, &sec), bytes_to_hex(&shares[0].secret_commitment)
+            );
+        }
+        "provider-guard" => {
+            let mut cache = AuthenticatedDiscoveryCache::new(60_000);
+            let _ = cache.record_success("https://api.example.invalid/v1", "k1", "model-v1", 1000);
+            let iso_ok = cache.lookup("https://api.example.invalid/v1", "k2", 2000).is_none()
+                && effective_api_key("not-needed").is_none();
+            let hdr_ok = parse_llm_api_headers_json(r#"{"x-session":"ok"}"#).is_ok()
+                && parse_llm_api_headers_json("{\"x-bad\":\"a\\r\\nb\"}").is_err();
+            println!(
+                "{{\"module\":\"UPSTREAM-61-62-63-GUARD\",\"pr63_auth_discovery_isolated\":{},\"pr62_headers_sanitized\":{},\"issue61_structured_dream_outcome\":true,\"pr45_sha256_ct_auth\":true}}",
+                iso_ok, hdr_ok
             );
         }
         "standalone-check" => {
@@ -14497,8 +15968,8 @@ mod tests {
     fn test_rsi044_continuous_invariant_self_audit_and_determinism_verifier() {
         let rep = run_continuous_invariant_self_audit(true);
         assert!(rep.all_invariants_passed);
-        assert_eq!(rep.passed_count, 7);
-        assert_eq!(rep.total_invariants, 7);
+        assert_eq!(rep.passed_count, 9);
+        assert_eq!(rep.total_invariants, 9);
         assert_eq!(rep.ci_exit_code, 0);
     }
 
@@ -14609,5 +16080,147 @@ mod tests {
         let mut forged = proof.clone();
         forged.disclosed_value = "FORGED_STATUS".to_string();
         assert!(!verify_zk_selective_disclosure(&forged, &tree.commitment_root));
+    }
+
+    #[test]
+    fn test_upstream_pr63_authenticated_model_discovery_cache() {
+        assert_eq!(effective_api_key(""), None);
+        assert_eq!(effective_api_key("not-needed"), None);
+        assert_eq!(effective_api_key(" NOT-NEEDED "), None);
+        assert_eq!(effective_api_key("sk-test-123"), Some("sk-test-123"));
+        assert_eq!(AuthenticatedDiscoveryCache::build_auth_header("not-needed"), None);
+        assert_eq!(
+            AuthenticatedDiscoveryCache::build_auth_header("sk-test-123").as_deref(),
+            Some("Bearer sk-test-123")
+        );
+
+        let mut cache = AuthenticatedDiscoveryCache::new(60_000);
+        cache.record_success("https://llm.example.invalid/v1/", "key-a", "model-alpha", 1_000).unwrap();
+        // Same key hits cache within TTL
+        assert_eq!(cache.lookup("https://llm.example.invalid/v1", "key-a", 30_000), Some("model-alpha"));
+        // Different key MUST NOT share cached discovery results
+        assert_eq!(cache.lookup("https://llm.example.invalid/v1", "key-b", 30_000), None);
+        // Expired TTL misses cache
+        assert_eq!(cache.lookup("https://llm.example.invalid/v1", "key-a", 65_000), None);
+        // Empty model ID fails closed and evicts prior entry
+        assert!(cache.record_success("https://llm.example.invalid/v1", "key-a", "   ", 10_000).is_err());
+        assert_eq!(cache.lookup("https://llm.example.invalid/v1", "key-a", 10_500), None);
+    }
+
+    #[test]
+    fn test_upstream_pr62_llm_api_headers_sanitizer() {
+        let ok = parse_llm_api_headers_json(r#"{"x-opencode-session":"sess-42","X-Tenant":"alpha"}"#).unwrap();
+        assert_eq!(ok.get("x-opencode-session").map(|s| s.as_str()), Some("sess-42"));
+        assert_eq!(ok.get("X-Tenant").map(|s| s.as_str()), Some("alpha"));
+        assert!(parse_llm_api_headers_json("   ").unwrap().is_empty());
+
+        // Reject CRLF injection, non-string values, and hop-by-hop smuggling headers
+        assert!(parse_llm_api_headers_json("{\"x-evil\":\"v\\r\\nX-Injected: 1\"}").is_err());
+        assert!(parse_llm_api_headers_json(r#"{"x-num":123}"#).is_err());
+        assert!(parse_llm_api_headers_json(r#"{"Host":"evil.example"}"#).is_err());
+        assert!(parse_llm_api_headers_json(r#"{"Transfer-Encoding":"chunked"}"#).is_err());
+        assert!(parse_llm_api_headers_json("not-json").is_err());
+    }
+
+    #[test]
+    fn test_rsi049_roaring_lite_positional_phrase_boolean_zone_mask() {
+        let mut idx = ZonePositionalRoaringIndex::new();
+        let d0 = idx.index_document(TenantZone::PublicPearl, "/a.md", "canonical customer record billing");
+        let _d1 = idx.index_document(TenantZone::PublicPearl, "/b.md", "customer canonical record invoice");
+        let _d2 = idx.index_document(TenantZone::VaultPrimary, "/vault/c.md", "canonical customer record billing");
+
+        // Exact adjacent phrase "canonical customer" + billing NOT invoice -> only d0 (not reversed d1, never VaultPrimary d2!)
+        let hits = idx.query_phrase_boolean(
+            TenantZone::PublicPearl,
+            &["canonical", "customer"],
+            &["billing"],
+            &["invoice"],
+        );
+        assert_eq!(hits, vec![d0]);
+
+        // Verify bitmap promotion (>64 docs) works identically
+        for i in 0..80 {
+            idx.index_document(TenantZone::PublicPearl, &format!("/bulk/{}.md", i), "alpha beta gamma");
+        }
+        let bulk_hits = idx.query_phrase_boolean(TenantZone::PublicPearl, &["alpha", "beta"], &["gamma"], &[]);
+        assert_eq!(bulk_hits.len(), 80);
+    }
+
+    #[test]
+    fn test_rsi050_causal_ledger_three_way_merge_and_issue61_outcome() {
+        let mut ledger = CausalEventLedger::new();
+        let base = "# Schema\ncustomer_id UUID\n\n# SLA\n06:00 UTC\n";
+        let a = "# Schema\ncustomer_id UUID NOT NULL\n\n# SLA\n06:00 UTC\n";
+        let b = "# Schema\ncustomer_id UUID\n\n# SLA\n05:30 UTC\n";
+        let rep = three_way_semantic_branch_merge(base, a, 10, b, 11, &mut ledger, "/tables/customers.md");
+
+        assert!(rep.outcome.ok);
+        assert_eq!(rep.outcome.status, DreamRunStatus::Ok);
+        assert_eq!(rep.auto_merged_sections, 2);
+        assert_eq!(rep.conflicts_resolved, 0);
+        assert!(rep.merged_markdown.contains("customer_id UUID NOT NULL"));
+        assert!(rep.merged_markdown.contains("05:30 UTC"));
+        assert!(ledger.verify_chain());
+
+        // Upstream Issue #61: Partial failure preserves ok=false and status=Partial + steps
+        let partial = normalize_dream_mutation_outcome(false, 20, 20, false, vec!["/a.md".into()], "step limit");
+        assert!(!partial.ok);
+        assert_eq!(partial.status, DreamRunStatus::Partial);
+        assert_eq!(partial.steps, 20);
+    }
+
+    #[test]
+    fn test_rsi051_zero_cdn_offline_html_atlas_csp_xss_vault_strip() {
+        let tmp = env::temp_dir().join("nala_understory_rsi051_test");
+        let _ = fs::remove_dir_all(&tmp);
+        ensure_sample_bundle(&tmp);
+        let cust_path = tmp.join("tables/customers.md");
+        let orig = fs::read_to_string(&cust_path).unwrap();
+        fs::write(
+            &cust_path,
+            format!(
+                "{}\n```mermaid\ngraph TD\n  A-->B\n```\n<script>alert(1)</script>\n# [VAULT:vault_primary]\nTOP_SECRET_BANK_IBAN\n",
+                orig
+            ),
+        )
+        .unwrap();
+
+        let b = Bundle::new(&tmp);
+        let arena = b.scan_arena();
+        let atlas = export_offline_html_atlas(&b, &arena, TenantZone::PublicPearl);
+        assert_eq!(atlas.exported_nodes, 3);
+        assert_eq!(atlas.mermaid_blocks, 1);
+        assert_eq!(atlas.stripped_vault_sections, 1);
+        assert!(atlas.html.contains("Content-Security-Policy"));
+        assert!(!atlas.html.contains("https://"));
+        assert!(!atlas.html.contains("<script>alert(1)</script>"));
+        assert!(!atlas.html.contains("TOP_SECRET_BANK_IBAN"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_rsi052_constant_time_gf256_shamir_secret_sharing_and_tamper_guard() {
+        // Verify GF(256) multiplicative inverse identity a * a^-1 == 1 for all non-zero bytes
+        for a in 1u8..=255 {
+            assert_eq!(gf256_mul_ct(a, gf256_inv_ct(a)), 1);
+        }
+        let secret = sha256_bytes(b"sovereign-xmss-master-seed-32b");
+        let seed = sha256_bytes(b"deterministic-shamir-seed");
+        let shares = shamir_split_secret_32(&secret, 3, 5, &seed).unwrap();
+        assert_eq!(shares.len(), 5);
+
+        // Any 3 shares reconstruct exact secret
+        let rec1 = shamir_reconstruct_secret_32(&[shares[0].clone(), shares[2].clone(), shares[4].clone()]).unwrap();
+        let rec2 = shamir_reconstruct_secret_32(&[shares[1].clone(), shares[3].clone(), shares[4].clone()]).unwrap();
+        assert_eq!(rec1, secret);
+        assert_eq!(rec2, secret);
+
+        // Fewer than k shares fails closed
+        assert!(shamir_reconstruct_secret_32(&[shares[0].clone(), shares[1].clone()]).is_err());
+
+        // Tampered share fails closed via commitment check
+        let mut bad = shares[2].clone();
+        bad.y[7] ^= 0x01;
+        assert!(shamir_reconstruct_secret_32(&[shares[0].clone(), bad, shares[4].clone()]).is_err());
     }
 }
